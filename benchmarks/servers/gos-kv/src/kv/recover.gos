@@ -62,11 +62,11 @@ fn sections(st: &mut kv::Store, gen: i64, buf: Vec<u8>, apply: bool) -> bool {
         p += 1
         if tag == HINT_END {
             if p + 8 != n - 4 { return false }
-            return binary::get_u64_le_at(buf, p).unwrap_or(0u64) as i64 == seen
+            return binary::get_u64_le_at(buf, p).unwrap_or(0u64) as% i64 == seen
         }
         if tag == HINT_KEYS {
             if p + 8 > n - 4 { return false }
-            let count = binary::get_u64_le_at(buf, p).unwrap_or(0u64) as i64
+            let count = binary::get_u64_le_at(buf, p).unwrap_or(0u64) as% i64
             p += 8
             for _ in 0..count {
                 let next = flat_record(st, gen, buf, p, n - 4, apply)
@@ -87,8 +87,8 @@ fn sections(st: &mut kv::Store, gen: i64, buf: Vec<u8>, apply: bool) -> bool {
                 Err(_) => return false
             }
             p += nlen
-            let count = binary::get_u64_le_at(buf, p).unwrap_or(0u64) as i64
-            let top = binary::get_u64_le_at(buf, p + 8).unwrap_or(0u64) as i64
+            let count = binary::get_u64_le_at(buf, p).unwrap_or(0u64) as% i64
+            let top = binary::get_u64_le_at(buf, p + 8).unwrap_or(0u64) as% i64
             p += 16
             if count < 0 || p + count * HINT_ROW_LEN > n - 4 { return false }
             if apply {
@@ -96,10 +96,10 @@ fn sections(st: &mut kv::Store, gen: i64, buf: Vec<u8>, apply: bool) -> bool {
                 rows::reserve(st, tid, top)
                 for i in 0..count {
                     let r = p + i * HINT_ROW_LEN
-                    let rid = binary::get_u64_le_at(buf, r).unwrap_or(0u64) as i64
+                    let rid = binary::get_u64_le_at(buf, r).unwrap_or(0u64) as% i64
                     rows::remember_row(st, tid, rid, binary::get_u32_le_at(buf, r + 24).unwrap_or(0u32), kv::Entry {
                         file: gen
-                        offset: binary::get_u64_le_at(buf, r + 8).unwrap_or(0u64) as i64
+                        offset: binary::get_u64_le_at(buf, r + 8).unwrap_or(0u64) as% i64
                         vlen: binary::get_u32_le_at(buf, r + 16).unwrap_or(0u32) as i64
                         crc: binary::get_u32_le_at(buf, r + 20).unwrap_or(0u32)
                     })
@@ -109,7 +109,7 @@ fn sections(st: &mut kv::Store, gen: i64, buf: Vec<u8>, apply: bool) -> bool {
                 // header names, which is what lets a reader size the table once.
                 let mut last: i64 = 0
                 for i in 0..count {
-                    let rid = binary::get_u64_le_at(buf, p + i * HINT_ROW_LEN).unwrap_or(0u64) as i64
+                    let rid = binary::get_u64_le_at(buf, p + i * HINT_ROW_LEN).unwrap_or(0u64) as% i64
                     if rid <= last || rid > top { return false }
                     last = rid
                 }
@@ -141,7 +141,7 @@ fn flat_record(st: &mut kv::Store, gen: i64, buf: Vec<u8>, p: i64, end: i64, app
     if apply {
         rows::remember(st, key, kv::Entry {
             file: gen
-            offset: binary::get_u64_le_at(buf, p + 10).unwrap_or(0u64) as i64
+            offset: binary::get_u64_le_at(buf, p + 10).unwrap_or(0u64) as% i64
             vlen: binary::get_u32_le_at(buf, p + 2).unwrap_or(0u32) as i64
             crc: binary::get_u32_le_at(buf, p + 6).unwrap_or(0u32)
         })

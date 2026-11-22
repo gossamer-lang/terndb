@@ -165,7 +165,7 @@ pub fn encode_into(buf: &mut Vec<u8>, v: Value) {
         return
     }
     if v.tag == TAG_F32 || v.tag == TAG_F64 {
-        buf.extend(binary::put_u64_le(#[], v.f.to_bits() as i64))
+        buf.extend(binary::put_u64_le(#[], v.f.to_bits() as% i64))
         return
     }
     if v.tag == TAG_TEXT {
@@ -218,23 +218,23 @@ fn decode_at(buf: Vec<u8>, pos: i64, next: &mut i64) -> Result<Value, String> {
 // there.
 fn decode_fixed(buf: Vec<u8>, p: i64, tag: u8) -> Result<Value, String> {
     if tag == TAG_BOOL { return Ok(Value::bool(buf[p] != 0u8)) }
-    if tag == TAG_I8 { return Ok(Value::int8(buf[p] as i8 as i64)) }
+    if tag == TAG_I8 { return Ok(Value::int8(buf[p] as% i8 as i64)) }
     if tag == TAG_I16 {
         match binary::get_u16_le_at(buf, p) {
-            Ok(x) => return Ok(Value::int16(x as i16 as i64))
+            Ok(x) => return Ok(Value::int16(x as% i16 as i64))
             Err(e) => return Err("decode: " + e.message())
         }
     }
     if tag == TAG_I32 {
         match binary::get_u32_le_at(buf, p) {
-            Ok(x) => return Ok(Value::int32(x as i32 as i64))
+            Ok(x) => return Ok(Value::int32(x as% i32 as i64))
             Err(e) => return Err("decode: " + e.message())
         }
     }
     match binary::get_u64_le_at(buf, p) {
         Ok(bits) => {
-            if tag == TAG_I64 { return Ok(Value::int(bits as i64)) }
-            if tag == TAG_DT { return Ok(Value::datetime(bits as i64)) }
+            if tag == TAG_I64 { return Ok(Value::int(bits as% i64)) }
+            if tag == TAG_DT { return Ok(Value::datetime(bits as% i64)) }
             if tag == TAG_F32 { return Ok(Value::float32(f64::from_bits(bits))) }
             Ok(Value::float(f64::from_bits(bits)))
         }

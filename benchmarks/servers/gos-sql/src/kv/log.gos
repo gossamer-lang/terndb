@@ -116,7 +116,7 @@ pub(package) fn loc_vlen(w: i64) -> i64 { w & VLEN_MASK }
 
 pub(package) fn gc_gen(w: i64) -> i64 { w >> 32 }
 
-pub(package) fn gc_crc(w: i64) -> u32 { w as u32 }
+pub(package) fn gc_crc(w: i64) -> u32 { w as% u32 }
 
 // Decimal digits a positive rowid is written with, which is what its key costs
 // on top of the table's prefix.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+- Requires Gossamer 0.84.0.
+- A row whose CRC, float bits, or narrow integer columns have the high bit set reads back on Gossamer 0.82.2 and later, where a checked cast stopped the read; rendering a negative float column as JSON no longer stops the program.
+- Recovery reads a corrupt count or offset as the out-of-range value it checks for, where it stopped the program.
+- A `--` comment at the very end of a statement is recognized without reading past the text.
+
 ## 0.3.2
 
 - Requires Gossamer 0.81.1.

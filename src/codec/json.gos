@@ -102,7 +102,7 @@ fn render_columns(out: &mut String, buf: Vec<u8>, start: i64, end: i64, plan: Re
         match tag {
             codec::TAG_I8 => {
                 if p + 1 > n { return false }
-                out.push_str((buf[p] as i8 as i64).to_string())
+                out.push_str((buf[p] as% i8 as i64).to_string())
                 p += 1
             }
             codec::TAG_I16 => {
@@ -129,7 +129,7 @@ fn render_columns(out: &mut String, buf: Vec<u8>, start: i64, end: i64, plan: Re
             }
             codec::TAG_F32 | codec::TAG_F64 => {
                 if p + 8 > n { return false }
-                out.push_str(f64::from_bits(i64_at(buf, p) as u64).to_string())
+                out.push_str(f64::from_bits(i64_at(buf, p) as% u64).to_string())
                 p += 8
             }
             codec::TAG_TEXT => {
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn every_rendered_column_matches_the_value_it_encodes() {
         let vals = #[codec::Value::int8(-8), codec::Value::int16(-300), codec::Value::int32(70_000), codec::Value::int(-9_007_199_254_740_993)
-            codec::Value::float32(0.5), codec::Value::datetime(1_699_999_999_000), codec::Value::bool(false), codec::Value::text("héllo 🌍")]
+            codec::Value::float32(0.5), codec::Value::float32(-0.5), codec::Value::datetime(1_699_999_999_000), codec::Value::bool(false), codec::Value::text("héllo 🌍")]
         let mut buf: Vec<u8> = #[]
         for v in vals { codec::encode_into(&mut buf, v) }
         let mut names: Vec<String> = #[]
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn a_value_renders_the_same_alone_as_it_does_in_a_row() {
         let vals = #[codec::Value::nil(), codec::Value::bool(true), codec::Value::int32(5), codec::Value::float(2.5)
-            codec::Value::text("a\"b"), codec::Value::datetime(0)]
+            codec::Value::float(-2.5), codec::Value::text("a\"b"), codec::Value::datetime(0)]
         for v in vals {
             let mut buf: Vec<u8> = #[]
             codec::encode_into(&mut buf, v)

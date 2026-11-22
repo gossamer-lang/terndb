@@ -93,7 +93,7 @@ pub fn normalize(src: String, args: &mut Vec<codec::Value>) -> String {
 
 // Whether a `--` comment opens at `i`.
 fn opens_comment(src: String, i: i64, n: i64) -> bool {
-    src.byte_at(i) == 45 && i + 1 < n && src.byte_at(i + 1) == 45
+    i + 1 < n && src.byte_at(i) == 45 && src.byte_at(i + 1) == 45
 }
 
 // Past the run of whitespace and comments at `i`, which together are one
