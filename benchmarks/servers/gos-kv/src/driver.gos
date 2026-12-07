@@ -1,0 +1,424 @@
+use {
+    std::database::sql
+    std::errors
+    std::fs
+    std::sync::{AtomicI64, MutexCell, Permit, Semaphore}
+    crate::codec
+    crate::engine
+}
+
+// terndb as a `std::database::sql` driver, registered under the name "terndb".
+//
+//   driver::register()
+//   let mut db = sql::open("terndb", "path/to/folder")?
+//
+// A folder has one writing process, so every connection a process opens to one
+// folder shares one engine. Statements on it take turns: each holds the
+// folder's single permit while it runs, and a transaction holds the permit
+// from `begin` to `commit` or `rollback`, so the statements inside it run with
+// no other connection's statement between them. A statement completes as it
+// runs; `rollback` cannot undo one, and says so when the transaction wrote.
+
+/// The name the driver registers under, which `sql::open` takes.
+pub const NAME: String = "terndb"
+
+/// Registers the driver with `std::database::sql` under [`NAME`].
+pub fn register() {
+    sql::register_native(NAME, Driver {})
+}
+
+/// The terndb driver; [`register`] hands it to `std::database::sql`.
+pub struct Driver {}
+
+/// One folder's engine and the permit its statements take turns holding.
+///
+/// It is shared by every connection and statement on the folder: a write
+/// through one is seen through all of them.
+pub struct Folder {
+    eng: engine::Engine
+    path: String
+    turn: Semaphore
+    /// The permit an open transaction holds, and the connection holding it (0
+    /// for none).
+    held: Option<Permit>
+    holder: AtomicI64
+    /// Statements that wrote since the open transaction began.
+    tx_writes: i64
+    /// Connections open on the folder.
+    conns: i64
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {}
+}
+
+/// A connection: one user of a folder's shared engine.
+pub struct Conn {
+    id: i64
+    folder: Folder
+}
+
+/// A statement, parsed when it was prepared.
+pub struct Stmt {
+    conn: i64
+    folder: Folder
+    src: String
+    is_select: bool
+    /// The SELECT's plan once it has run, at most one. It is run where it lies,
+    /// since taking a plan out by value copies every field it carries.
+    plan: Vec<engine::plan::Prepared>
+}
+
+/// The rows a query answered, read out one at a time.
+pub struct Rows {
+    cols: Vec<String>
+    rows: Vec<Vec<sql::Value>>
+    at: i64
+}
+
+static FOLDERS: MutexCell<Map<String, Folder>> = MutexCell::new({})
+static NEXT_CONN: AtomicI64 = AtomicI64::new(1)
+
+impl sql::Driver for Driver {
+    type Conn = Conn
+    type Stmt = Stmt
+    type Rows = Rows
+
+    fn open(&self, url: String) -> Result<Conn, errors::Error> {
+        let key = folder_key(url)?
+        let mut found: Result<Folder, String> = Err("")
+        FOLDERS.update(|mut m| {
+            match m.get(key) {
+                Some(f) => {
+                    let mut shared = f
+                    shared.conns += 1
+                    found = Ok(shared)
+                }
+                None => {
+                    match engine::open(key) {
+                        Ok(eng) => {
+                            let f = Folder {
+                                eng
+                                path: key
+                                turn: Semaphore::new(1)
+                                held: None
+                                holder: AtomicI64::new(0)
+                                tx_writes: 0
+                                conns: 1
+                            }
+                            m.insert(key, f)
+                            found = Ok(f)
+                        }
+                        Err(e) => found = Err(e)
+                    }
+                }
+            }
+            m
+        })
+        match found {
+            Ok(folder) => Ok(Conn { id: NEXT_CONN.fetch_add(1), folder })
+            Err(e) => Err(errors::new(e))
+        }
+    }
+
+    fn close(&self, conn: Conn) -> Result<(), errors::Error> {
+        let mut c = conn
+        if c.folder.holder.load() == c.id { end_transaction(&mut c.folder) }
+        let mut last = false
+        FOLDERS.update(|mut m| {
+            c.folder.conns -= 1
+            if c.folder.conns == 0 {
+                let _ = m.remove(c.folder.path)
+                last = true
+            }
+            m
+        })
+        // The last connection gives the folder up, so another writer may open it.
+        if last { c.folder.eng.close().map_err(|e| errors::new(e))? }
+        Ok(())
+    }
+
+    fn prepare(&self, conn: &mut Conn, sql: String) -> Result<Stmt, errors::Error> {
+        let parsed = crate::sql::parser::parse(sql).map_err(|e| errors::new(e))?
+        let is_select = match parsed {
+            crate::sql::Stmt::Select(_) => true
+            _ => false
+        }
+        Ok(Stmt { conn: conn.id, folder: conn.folder, src: sql, is_select, plan: #[] })
+    }
+
+    fn execute(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        let args = bound(params)?
+        let res = run(stmt, args)?
+        Ok(sql::ExecResult { rows_affected: res.count, last_insert_id: res.last_rowid })
+    }
+
+    fn query(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<Rows, errors::Error> {
+        let args = bound(params)?
+        let res = run(stmt, args)?
+        Ok(Rows { cols: res.cols, rows: res.rows.map(|r| r.vals.map(value_of)), at: 0 })
+    }
+
+    fn columns(&self, rows: Rows) -> Vec<String> { rows.cols }
+
+    fn next_row(&self, rows: &mut Rows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.at >= rows.rows.len() { return Ok(None) }
+        rows.at += 1
+        Ok(Some(rows.rows[rows.at - 1]))
+    }
+
+    fn begin(&self, conn: &mut Conn, _iso: sql::IsolationLevel) -> Result<(), errors::Error> {
+        if conn.folder.holder.load() == conn.id {
+            return Err(errors::new("a transaction is already open on this connection"))
+        }
+        let permit = conn.folder.turn.acquire()
+        conn.folder.held = Some(permit)
+        conn.folder.tx_writes = 0
+        conn.folder.holder.store(conn.id)
+        Ok(())
+    }
+
+    fn commit(&self, conn: &mut Conn) -> Result<(), errors::Error> {
+        if conn.folder.holder.load() != conn.id {
+            return Err(errors::new("no transaction is open on this connection"))
+        }
+        end_transaction(&mut conn.folder)
+        Ok(())
+    }
+
+    fn rollback(&self, conn: &mut Conn) -> Result<(), errors::Error> {
+        if conn.folder.holder.load() != conn.id {
+            return Err(errors::new("no transaction is open on this connection"))
+        }
+        let wrote = conn.folder.tx_writes
+        end_transaction(&mut conn.folder)
+        if wrote > 0 {
+            return Err(errors::new(f"rollback: terndb cannot undo a completed statement; the {wrote} statement(s) this transaction wrote stay written"))
+        }
+        Ok(())
+    }
+}
+
+// Ends the open transaction, giving its permit back for the next statement.
+fn end_transaction(folder: &mut Folder) {
+    folder.holder.store(0)
+    folder.tx_writes = 0
+    folder.held = None
+}
+
+// Runs a statement with its folder's permit held: the transaction's, when its
+// connection holds one, or its own for the length of the statement.
+fn run(stmt: &mut Stmt, args: Vec<codec::Value>) -> Result<engine::QueryResult, errors::Error> {
+    let in_tx = stmt.folder.holder.load() == stmt.conn
+    let _turn = if in_tx { None } else { Some(stmt.folder.turn.acquire()) }
+    let res = if stmt.is_select {
+        if stmt.plan.is_empty() {
+            stmt.plan.push(engine::plan::prepare(&mut stmt.folder.eng, stmt.src).map_err(|e| errors::new(e))?)
+        }
+        stmt.plan[0].run(&mut stmt.folder.eng, args)
+    } else {
+        stmt.folder.eng.exec_args(stmt.src, args)
+    }
+    let out = res.map_err(|e| errors::new(e))?
+    if in_tx && !stmt.is_select { stmt.folder.tx_writes += 1 }
+    Ok(out)
+}
+
+// A folder is named by its absolute path, so two spellings of one folder share
+// its engine rather than the second being refused as a second writer.
+fn folder_key(url: String) -> Result<String, errors::Error> {
+    if url == "" { return Err(errors::new("terndb: the URL is the folder to open, and it is empty")) }
+    if !fs::exists(url) {
+        fs::create_dir_all(url).map_err(|e| errors::wrap(e, f"terndb: creating {url}"))?
+    }
+    fs::canonicalize(url).map_err(|e| errors::wrap(e, f"terndb: resolving {url}"))
+}
+
+// The engine's values for the caller's bound parameters.
+fn bound(params: Vec<sql::Value>) -> Result<Vec<codec::Value>, errors::Error> {
+    let mut out: Vec<codec::Value> = #[]
+    for p in params {
+        out.push(match p {
+            sql::Value::Null => codec::Value::nil()
+            sql::Value::Bool(b) => codec::Value::bool(b)
+            sql::Value::Int(n) => codec::Value::int(n)
+            sql::Value::Float(f) => codec::Value::float(f)
+            sql::Value::Text(s) => codec::Value::text(s)
+            sql::Value::Blob(_) => return Err(errors::new("terndb has no binary column type; store bytes as text, base64-encoded"))
+        })
+    }
+    Ok(out)
+}
+
+// A stored value as `std::database::sql` carries it. A DATETIME is its RFC 3339
+// text, which is what a time decodes from.
+fn value_of(v: codec::Value) -> sql::Value {
+    if v.tag == codec::TAG_NIL { return sql::Value::Null }
+    if v.tag == codec::TAG_BOOL { return sql::Value::Bool(v.b) }
+    if codec::is_int(v.tag) { return sql::Value::Int(v.i) }
+    if v.tag == codec::TAG_F32 || v.tag == codec::TAG_F64 { return sql::Value::Float(v.f) }
+    if v.tag == codec::TAG_DT { return sql::Value::Text(codec::datetime::render(v.i)) }
+    sql::Value::Text(v.s)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::database::sql
+    use std::errors
+    use std::fs
+    use crate::engine
+
+    fn fresh(name: String) -> String {
+        let dir = "/tmp/terndb_driver_test/" + name
+        let _ = fs::remove_dir_all(dir)
+        let _ = fs::create_dir_all(dir)
+        dir
+    }
+
+    fn opened(dir: String) -> sql::Conn {
+        super::register()
+        sql::open(super::NAME, dir).unwrap_or_else(|e| panic(f"open {dir}: {e}"))
+    }
+
+    fn texts(db: &mut sql::Conn, src: String, col: String) -> Vec<String> {
+        let mut out: Vec<String> = #[]
+        let mut rows = db.query(src, []).unwrap_or_else(|e| panic(f"{src}: {e}"))
+        while let Some(row) = rows.next_row().unwrap_or_else(|e| panic(f"{e}")) {
+            out.push(row.get_text(col).unwrap_or_else(|e| panic(f"{e}")))
+        }
+        out
+    }
+
+    #[test]
+    fn statements_run_and_rows_come_back_typed() -> Result<(), errors::Error> {
+        let mut db = opened(fresh("typed"))
+        db.execute("CREATE TABLE users (name TEXT, age INT32, score FLOAT, active BOOL, born DATETIME)", [])?
+        let n = db.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?)", [
+            sql::Value::Text("ada"), sql::Value::Int(36), sql::Value::Float(1.5)
+            sql::Value::Bool(true), sql::Value::Text("1815-12-10T00:00:00Z")
+        ])?
+        assert_eq(n, 1)
+        assert_eq(db.last_insert_id(), Some(1))
+        db.execute("INSERT INTO users (name) VALUES (?), (?)", [sql::Value::Text("bob"), sql::Value::Text("cy")])?
+        assert_eq(db.last_insert_id(), Some(3), "the id of the statement's last row")
+        db.execute("UPDATE users SET age = 1 WHERE name = 'bob'", [])?
+        assert_eq(db.last_insert_id(), None, "an update assigns no id")
+
+        let mut rows = db.query("SELECT * FROM users WHERE name = ?", [sql::Value::Text("ada")])?
+        let Some(row) = rows.next_row()? else { return Err(errors::new("no row")) }
+        assert_eq(row.get_text("name")?, "ada")
+        assert_eq(row.get_i64("age")?, 36)
+        assert_eq(row.get_f64("score")?, 1.5)
+        assert_eq(row.get_bool("active")?, true)
+        assert_eq(row.get_text("born")?, "1815-12-10T00:00:00.000Z")
+        assert(rows.next_row()?.is_none())
+        rows.close()?
+        let mut nulls = db.query("SELECT age FROM users WHERE name = 'cy'", [])?
+        let Some(cy) = nulls.next_row()? else { return Err(errors::new("no row")) }
+        assert_eq(cy.get_opt_i64("age")?, None)
+        nulls.close()?
+        db.close()
+    }
+
+    #[test]
+    fn a_bad_statement_or_value_is_an_error() -> Result<(), errors::Error> {
+        let mut db = opened(fresh("errors"))
+        assert(db.execute("CREATE TABLE", []).is_err())
+        db.execute("CREATE TABLE t (a INT8, b TEXT)", [])?
+        assert(db.execute("INSERT INTO t VALUES (?, ?)", [sql::Value::Int(300), sql::Value::Text("x")]).is_err())
+        assert(db.execute("INSERT INTO t VALUES (?, ?)", [sql::Value::Int(1), sql::Value::Blob(#[1u8])]).is_err())
+        db.execute("CREATE UNIQUE INDEX ON t (b)", [])?
+        db.execute("INSERT INTO t VALUES (1, 'x')", [])?
+        match db.execute("INSERT INTO t VALUES (2, 'x')", []) {
+            Ok(_) => assert(false, "a repeated value was accepted")
+            Err(e) => assert(f"{e}".contains(engine::unique::VIOLATION), f"{e}")
+        }
+        db.close()
+    }
+
+    #[test]
+    fn connections_to_one_folder_share_its_engine() -> Result<(), errors::Error> {
+        let dir = fresh("shared")
+        let mut a = opened(dir)
+        let mut b = opened(dir + "/.")
+        a.execute("CREATE TABLE t (v TEXT)", [])?
+        b.execute("INSERT INTO t VALUES ('from b')", [])?
+        assert_eq(texts(&mut a, "SELECT v FROM t", "v"), #["from b"])
+        a.close()?
+        b.execute("INSERT INTO t VALUES ('after a closed')", [])?
+        b.close()?
+        // The last connection gone, the folder is free for a writer of its own.
+        let mut eng = engine::open(dir).map_err(|e| errors::new(e))?
+        assert_eq(eng.exec("SELECT * FROM t").map_err(|e| errors::new(e))?.count, 2)
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_statement_runs_again_and_follows_the_schema() -> Result<(), errors::Error> {
+        let mut db = opened(fresh("prepared"))
+        db.execute("CREATE TABLE t (a INT32, b TEXT)", [])?
+        let mut ins = db.prepare("INSERT INTO t VALUES (?, ?)")?
+        for i in 0..3 { ins.execute([sql::Value::Int(i), sql::Value::Text(f"r{i}")])? }
+        ins.close()
+        assert_eq(texts(&mut db, "SELECT b FROM t ORDER BY a DESC LIMIT 1", "b"), #["r2"])
+        let mut sel = db.prepare("SELECT * FROM t WHERE a = ?")?
+        let mut rows = sel.query([sql::Value::Int(1)])?
+        assert_eq(rows.columns(), #["a", "b"])
+        rows.close()?
+        db.execute("ALTER TABLE t ADD COLUMN c BOOL", [])?
+        let mut again = sel.query([sql::Value::Int(1)])?
+        assert_eq(again.columns(), #["a", "b", "c"])
+        again.close()?
+        sel.close()
+        db.close()
+    }
+
+    #[test]
+    fn a_committed_transaction_keeps_other_connections_out_until_it_ends() -> Result<(), errors::Error> {
+        let dir = fresh("tx_commit")
+        let mut a = opened(dir)
+        a.execute("CREATE TABLE t (v TEXT)", [])?
+        let mut tx = a.begin()?
+        tx.execute_params("INSERT INTO t VALUES (?)", [sql::Value::Text("a1")])?
+        assert_eq(tx.last_insert_id(), Some(1))
+        // Another connection's write waits for the transaction's permit, so it
+        // lands after every statement of the transaction, never between them.
+        let mut landed: i64 = 0
+        cohort {
+            let other = spawn(|| {
+                let mut b = opened(dir)
+                let n = b.execute("INSERT INTO t VALUES ('b')", []).unwrap_or(-1)
+                let _ = b.close()
+                n
+            })
+            tx.execute_params("INSERT INTO t VALUES (?)", [sql::Value::Text("a2")])?
+            tx.commit()?
+            landed = other.join().unwrap_or(-1)
+        }?
+        assert_eq(landed, 1)
+        assert_eq(texts(&mut a, "SELECT v FROM t WHERE rowid < 3 ORDER BY v", "v"), #["a1", "a2"])
+        assert_eq(texts(&mut a, "SELECT v FROM t WHERE rowid = 3", "v"), #["b"])
+        a.close()
+    }
+
+    #[test]
+    fn a_rollback_says_what_it_could_not_undo() -> Result<(), errors::Error> {
+        let mut db = opened(fresh("tx_rollback"))
+        db.execute("CREATE TABLE t (v TEXT)", [])?
+        let mut quiet = db.begin()?
+        assert_eq(texts(&mut db, "SELECT v FROM t", "v"), #[])
+        quiet.rollback()?
+        let mut tx = db.begin()?
+        tx.execute("INSERT INTO t VALUES ('kept')")?
+        match tx.rollback() {
+            Ok(()) => assert(false, "a rollback after a write reported success")
+            Err(e) => assert(f"{e}".contains("cannot undo"), f"{e}")
+        }
+        assert_eq(texts(&mut db, "SELECT v FROM t", "v"), #["kept"])
+        // The permit is back: a new transaction begins and commits.
+        let mut next = db.begin()?
+        next.execute("INSERT INTO t VALUES ('next')")?
+        next.commit()?
+        db.close()
+    }
+}

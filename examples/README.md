@@ -1,6 +1,6 @@
 # Examples
 
-Three programs, all in Gossamer, each a project of its own that reaches the
+Four programs, all in Gossamer, each a project of its own that reaches the
 library as a path dependency:
 
 ```toml
@@ -22,8 +22,9 @@ cd examples/crud && gos run . /tmp/users
 | [crud](crud) | `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `COMPACT`, and a reopen proving the writes are there |
 | [sql-read](sql-read) | reads four ways: parsed each time, with bound values, prepared once, and cached by shape |
 | [kv-read](kv-read) | one row by its identity: through the plan cache, through a prepared `WHERE rowid = ?`, and straight at the store |
+| [sql-driver](sql-driver) | terndb through `std::database::sql`: bound values, `last_insert_id`, a unique column, `ALTER TABLE`, a transaction, and what a rollback reports |
 
-`scripts/check-examples.sh` formats, checks and runs all three, and CI runs it
+`scripts/check-examples.sh` formats, checks and runs all four, and CI runs it
 beside the tests.
 
 ## crud

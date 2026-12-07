@@ -1,6 +1,4 @@
-use std::encoding::binary
-use crate::engine
-use crate::codec
+use {std::encoding::binary, crate::engine, crate::codec}
 
 // A table's columns: the record its definition is stored as, the narrowing of a
 // literal to a column's declared type, and the ordering every comparison and
@@ -48,7 +46,7 @@ pub(package) fn decode(buf: Vec<u8>) -> Result<engine::TableDef, String> {
         Err(_) => return Err("schema: truncated column count")
     }
     p += 2
-    let mut def = engine::TableDef { name: name, cols: #[], tags: #[] }
+    let mut def = engine::TableDef { name, cols: #[], tags: #[] }
     let mut i: i64 = 0
     while i < ncols {
         let col, next = take_name(buf, p)?
@@ -84,7 +82,7 @@ pub(package) fn coerce(val: codec::Value, tag: u8, col: String) -> Result<codec:
                 if val.i < lo || val.i > hi {
                     return Err("column '" + col + "' is " + codec::type_name_for_tag(tag) + "; " + val.i.to_string() + " is out of range")
                 }
-                return Ok(codec::Value { tag: tag, b: false, i: val.i, f: 0.0, s: "" })
+                return Ok(codec::Value { tag, b: false, i: val.i, f: 0.0, s: "" })
             }
             None => ()
         }

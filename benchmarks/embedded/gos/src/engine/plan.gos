@@ -1,10 +1,4 @@
-use crate::engine
-use crate::codec
-use crate::kv
-use crate::sql
-use super::filter
-use super::scan
-use super::order
+use {crate::engine, crate::codec, crate::kv, crate::sql, super::filter, super::scan, super::order}
 
 // A statement parsed and planned once, so running it again costs neither.
 //
@@ -42,6 +36,8 @@ pub struct Prepared {
     order_asc: bool
     limit: i64
     offset: i64
+    /// The engine's schema generation this plan was made under.
+    gen: i64
 }
 
 /// Parses and plans `src` so it can be run repeatedly.
@@ -88,12 +84,13 @@ pub fn prepare(eng: &mut engine::Engine, src: String) -> Result<Prepared, String
                 filter.cols.len() == 0 && !q.has_order && q.limit != 0 && q.offset == 0
             let tid = kv::rows::table_id(&mut eng.store, q.table)
             Ok(Prepared {
-                src: src, arity: arity, point_read: point_read, prefix: engine::row_prefix(q.table)
-                tid: tid, def: def, filter: filter
-                count_only: q.count_only, picks: picks, identity: identity
-                json_plan: codec::json::render_plan(out_cols), out_cols: out_cols
-                order_idx: order_idx, order_asc: q.order_asc
+                src, arity, point_read, prefix: engine::row_prefix(q.table)
+                tid, def, filter
+                count_only: q.count_only, picks, identity
+                json_plan: codec::json::render_plan(out_cols), out_cols
+                order_idx, order_asc: q.order_asc
                 limit: q.limit, offset: q.offset
+                gen: eng.schema_gen
             })
         }
         _ => Err("only a SELECT can be prepared; run the rest with exec")
@@ -102,6 +99,14 @@ pub fn prepare(eng: &mut engine::Engine, src: String) -> Result<Prepared, String
 
 /// What a prepared statement does once it has been planned.
 impl Prepared {
+    // A statement that changed the catalogue since this plan was made may have
+    // moved the columns it resolved or the row index it reads, so the plan is
+    // made again from its own text before it reads anything.
+    fn current(&mut self, eng: &mut engine::Engine) -> Result<(), String> {
+        if self.gen != eng.schema_gen { *self = prepare(eng, self.src)? }
+        Ok(())
+    }
+
     /// Reads the row `id` names into `out`, in the prepared statement's projection
     /// order, and answers whether the row was there.
     ///
@@ -111,6 +116,7 @@ impl Prepared {
     /// statement must be one a single read can answer - `WHERE rowid = ?` and
     /// nothing else - which is what [`prepare`] already recognises.
     pub fn read_row(&mut self, eng: &mut engine::Engine, id: i64, out: &mut Vec<codec::Value>) -> Result<bool, String> {
+        self.current(eng)?
         if !self.point_read {
             return Err("read_row takes a statement that names one row by its id: " + self.src)
         }
@@ -158,6 +164,7 @@ impl Prepared {
     /// projection naming its columns in some other order reaches them through the
     /// decoded row, and renders each the same way.
     pub fn read_json_into(&mut self, eng: &mut engine::Engine, id: i64, out: &mut String) -> Result<bool, String> {
+        self.current(eng)?
         if !self.point_read {
             return Err("read_row_json takes a statement that names one row by its id: " + self.src)
         }
@@ -203,6 +210,7 @@ impl Prepared {
     /// alone a result set built around them, so this hands back what the read
     /// produced and leaves the reading of it to the caller.
     pub fn read_bytes(&mut self, eng: &mut engine::Engine, id: i64) -> kv::Read {
+        if let Err(e) = self.current(eng) { return kv::Read::Fault(e) }
         if !self.point_read {
             return kv::Read::Fault("read_bytes takes a statement that names one row by its id: " + self.src)
         }
@@ -212,6 +220,7 @@ impl Prepared {
 
     /// Runs a prepared statement with `args` filling its placeholders in order.
     pub fn run(&mut self, eng: &mut engine::Engine, args: Vec<codec::Value>) -> Result<engine::QueryResult, String> {
+        self.current(eng)?
         if args.len() != self.arity {
             return Err("statement takes " + self.arity.to_string() + " argument(s), got " + args.len().to_string())
         }
@@ -234,7 +243,7 @@ impl Prepared {
                 if self.count_only { return engine::counted(1) }
                 let vals = codec::decode_row(bytes, self.def.cols.len())?
                 if self.identity {
-                    return Ok(engine::QueryResult { cols: self.out_cols, rows: #[engine::Row { rowid: rid, vals: vals }], count: 1 })
+                    return Ok(engine::QueryResult { cols: self.out_cols, rows: #[engine::Row { rowid: rid, vals }], count: 1 })
                 }
                 let mut picked: Vec<codec::Value> = #[]
                 for i in self.picks { picked.push(vals[i]) }
@@ -260,7 +269,7 @@ impl Prepared {
         for row in kept {
             let mut vals: Vec<codec::Value> = #[]
             for i in self.picks { vals.push(row.vals[i]) }
-            projected.push(engine::Row { rowid: row.rowid, vals: vals })
+            projected.push(engine::Row { rowid: row.rowid, vals })
         }
         Ok(engine::QueryResult { cols: self.out_cols, rows: projected, count: projected.len() })
     }
@@ -512,5 +521,43 @@ mod tests {
         // A miss answers false and leaves what the buffer held.
         assert(!whole.read_json_into(&mut eng, 99, &mut out).unwrap_or(true))
         assert_eq(out, "{\"id\":2,\"name\":\"c\",\"email\":\"c@d\",\"score\":2.5,\"active\":false}")
+    }
+    #[test]
+    fn a_plan_follows_a_table_dropped_and_created_again() {
+        let mut eng = opened(fresh("replan"))
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32, b TEXT)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES (1, 'x')"), 1)
+        let mut all = match super::prepare(&mut eng, "SELECT * FROM t") {
+            Ok(p) => p
+            Err(e) => panic(e)
+        }
+        assert_eq(run(&mut eng, "DROP TABLE t"), 1)
+        assert_eq(run(&mut eng, "CREATE TABLE t (b TEXT, a INT32, c BOOL)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES ('y', 2, true)"), 1)
+        match all.run(&mut eng, #[]) {
+            Ok(res) => {
+                assert_eq(res.cols, #["b", "a", "c"], "the plan reads the table as it is now")
+                assert_eq(res.render(), #["y|2|true"])
+            }
+            Err(e) => assert(false, e)
+        }
+    }
+
+    #[test]
+    fn the_plan_cache_follows_a_table_dropped_and_created_again() {
+        let mut eng = opened(fresh("replan_cache"))
+        let mut plans = engine::cache::Plans::new()
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32, b TEXT)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES (1, 'x')"), 1)
+        assert(plans.exec(&mut eng, "SELECT * FROM t WHERE a = 1").is_ok())
+        assert_eq(plans.row_json(&mut eng, "t", 1).unwrap_or(""), "{\"id\":1,\"a\":1,\"b\":\"x\"}")
+        assert_eq(run(&mut eng, "DROP TABLE t"), 1)
+        assert_eq(run(&mut eng, "CREATE TABLE t (b TEXT, a INT32)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES ('y', 1)"), 1)
+        match plans.exec(&mut eng, "SELECT * FROM t WHERE a = 1") {
+            Ok(res) => assert_eq(res.render(), #["y|1"])
+            Err(e) => assert(false, e)
+        }
+        assert_eq(plans.row_json(&mut eng, "t", 1).unwrap_or(""), "{\"id\":1,\"b\":\"y\",\"a\":1}")
     }
 }

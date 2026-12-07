@@ -1,5 +1,4 @@
-use std::fs
-use std::hash::crc32
+use {std::fs, std::hash::crc32}
 
 // terndb KV engine: a Bitcask-style append-only log with an in-memory index.
 //
@@ -211,8 +210,8 @@ fn ensure_dir(dir: String, read_only: bool) -> Result<(), String> {
 // A store with nothing in it, before the log is read back.
 fn empty_store(dir: String, read_only: bool) -> Store {
     Store {
-        dir: dir, gen: 0, index: Map::new(), data: None, cur_off: 0
-        read_only: read_only, live_bytes: 0, dead_bytes: 0, readers: Map::new()
+        dir, gen: 0, index: {}, data: None, cur_off: 0
+        read_only, live_bytes: 0, dead_bytes: 0, readers: {}
         tables: #[]
         durable: true, auto_compact: compact::AUTO_COMPACT_RATIO, in_batch: false, batch_start: 0, staged: #[]
         pending: #[]
@@ -322,12 +321,12 @@ pub(package) fn stage_put(st: &mut Store, key: String, val: Vec<u8>, kcrc: u32, 
         Err(e) => return Err(if alone { batch::undo(st, e) } else { e })
     }
     st.staged.push(batch::Staged {
-        key: key
-        entry: Entry { file: gen, offset: off, vlen: val.len(), crc: crc }
+        key
+        entry: Entry { file: gen, offset: off, vlen: val.len(), crc }
         remove: false
-        tid: tid
-        rid: rid
-        kcrc: kcrc
+        tid
+        rid
+        kcrc
     })
     if alone { batch::commit(st)? }
     Ok(())
@@ -349,7 +348,7 @@ impl Store {
             return Err(if alone { batch::undo(self, e) } else { e })
         }
         self.staged.push(batch::Staged {
-            key: key
+            key
             entry: Entry { file: 0, offset: 0, vlen: 0, crc: 0 }
             remove: true
             tid: -1
@@ -413,6 +412,18 @@ impl Store {
             if let Err(e) = f.sync_all() { return Err("sync: " + e.message()) }
         }
         Ok(())
+    }
+
+    /// Makes every completed write durable and gives up the directory, so another
+    /// writer may open it; a batch still open is rolled back. A closed store
+    /// refuses writes.
+    pub fn close(&mut self) -> Result<(), String> {
+        let rewound = if self.in_batch { batch::rollback(self) } else { Ok(()) }
+        let synced = self.sync()
+        self.data = None
+        self.lock = None
+        rewound?
+        synced
     }
 }
 
@@ -548,11 +559,7 @@ mod tests {
         assert(st.put(key, val).is_ok())
         assert_eq(must_get(&mut st, key), val)
         let mut all: Vec<u8> = #[]
-        let mut i: i64 = 0
-        while i < 256 {
-            all.push(i as u8)
-            i += 1
-        }
+        for i in 0..256 { all.push(i as u8) }
         assert(st.put("bytes", all).is_ok())
         assert_eq(must_get(&mut st, "bytes"), all)
     }
@@ -581,6 +588,7 @@ mod tests {
         bytes[at] = bytes[at] + 1u8
         assert(fs::write(path, bytes).is_ok())
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert(matches(after.get("k"), kv::Read::Absent)
             "the replay stops at a record it cannot verify")
@@ -604,17 +612,20 @@ mod tests {
         assert(fs::write(path, bytes).is_ok())
         let size = fs::file_size(path)
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(after.faults.len(), 1)
         assert(after.gen > 1, "writes go to a generation of their own")
         assert(after.put("later", #[5u8]).is_ok())
         assert_eq(fs::file_size(path), size, "the damaged generation is left as it was")
 
+        assert(after.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.faults.len(), 1, "the damage is still reported")
         assert_eq(must_get(&mut again, "first"), #[1u8])
         assert_eq(must_get(&mut again, "later"), #[5u8])
         assert(again.put("more", #[6u8]).is_ok())
+        assert(again.close().is_ok(), "the writer before a restart gives the folder up")
         let mut third = opened(dir)
         assert_eq(must_get(&mut third, "more"), #[6u8])
         assert_eq(must_get(&mut third, "later"), #[5u8])
@@ -642,6 +653,7 @@ mod tests {
         bytes[11] = bytes[11] + 1u8
         assert(fs::write(path, bytes).is_ok())
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert(matches(after.get("alpha"), kv::Read::Absent), "the altered key no longer names this record")
     }
@@ -727,6 +739,7 @@ mod tests {
             i += 1
         }
         assert(st.sync().is_ok())
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(after.len(), n)
         let mut j: i64 = 0

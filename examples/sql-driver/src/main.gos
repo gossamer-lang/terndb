@@ -1,0 +1,87 @@
+use {std::{env, errors, fs, process}, std::database::sql, terndb::driver}
+
+// terndb through `std::database::sql`, the interface every SQL driver shares.
+//
+// The driver registers under "terndb" and takes a folder as its URL. Every
+// connection a process opens to one folder shares the folder's engine; a
+// transaction keeps the others out from `begin` to its end.
+//
+//   gos run .            a fresh temporary directory, removed on the way out
+//   gos run . <dir>      a directory of your own, left behind
+
+fn main() {
+    let args = env::args()
+    let owned = args.len() == 0
+    let dir = if owned {
+        match fs::temp_dir("terndb-sql-driver-") {
+            Ok(d) => d
+            Err(e) => fail(f"temp dir: {e}")
+        }
+    } else {
+        args[0]
+    }
+    if let Err(e) = run(dir) { let _ = fail(f"{e}") }
+    if owned {
+        let _ = fs::remove_dir_all(dir)
+    } else {
+        println("")
+        println("the store is in {}", dir)
+    }
+}
+
+fn run(dir: String) -> Result<(), errors::Error> {
+    driver::register()
+    let mut db = sql::open(driver::NAME, dir)?
+
+    db.execute("CREATE TABLE IF NOT EXISTS users (email TEXT, name TEXT, score FLOAT, active BOOL, joined DATETIME)", [])?
+    // No two users share an address; a NULL address is held to nothing.
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ON users (email)", [])?
+
+    let mut add = db.prepare("INSERT INTO users VALUES (?, ?, ?, ?, ?)")?
+    for (email, name, score) in #[("ada@example.com", "ada", 1.5), ("grace@example.com", "grace", 2.5)] {
+        let n = add.execute([
+            sql::Value::Text(email), sql::Value::Text(name), sql::Value::Float(score)
+            sql::Value::Bool(true), sql::Value::Text("2024-01-02T03:04:05Z")
+        ])?
+        println("inserted {} row, id {}", n, db.last_insert_id().unwrap_or(0))
+    }
+    add.close()
+
+    match db.execute("INSERT INTO users (email, name) VALUES ('ada@example.com', 'impostor')", []) {
+        Ok(_) => println("a repeated address was accepted")
+        Err(e) => println("refused: {}", e)
+    }
+
+    // A column added to a table that already holds rows is NULL in each of them.
+    db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS city TEXT", [])?
+    db.execute("UPDATE users SET city = 'London' WHERE name = 'ada'", [])?
+
+    // The statements of a transaction run with no other connection's between them.
+    let mut tx = db.begin()?
+    tx.execute_params("UPDATE users SET score = ? WHERE name = ?", [sql::Value::Float(9.5), sql::Value::Text("grace")])?
+    tx.execute_params("INSERT INTO users (email, name) VALUES (?, ?)", [sql::Value::Text("alan@example.com"), sql::Value::Text("alan")])?
+    tx.commit()?
+
+    // terndb completes each statement as it runs, so a rollback says what stayed.
+    let mut undone = db.begin()?
+    undone.execute("DELETE FROM users WHERE name = 'alan'")?
+    match undone.rollback() {
+        Ok(()) => println("rolled back")
+        Err(e) => println("rollback: {}", e)
+    }
+
+    let mut rows = db.query("SELECT name, score, active, joined, city FROM users ORDER BY name", [])?
+    println("columns: {}", rows.columns().join(", "))
+    while let Some(row) = rows.next_row()? {
+        let city = row.get_opt_text("city")?.unwrap_or("-")
+        let joined = row.get_opt_text("joined")?.unwrap_or("-")
+        println("{} {} {} {} {}", row.get_text("name")?, row.get_f64("score")?, row.get_bool("active")?, joined, city)
+    }
+    rows.close()?
+    db.close()
+}
+
+fn fail(msg: String) -> String {
+    eprintln("sql-driver: {}", msg)
+    process::exit(1)
+}

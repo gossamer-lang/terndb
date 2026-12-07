@@ -1,8 +1,4 @@
-use crate::sql
-use crate::engine
-use crate::codec
-use crate::kv
-use super::filter
+use {crate::sql, crate::engine, crate::codec, crate::kv, super::filter}
 
 // The walk a statement's rows come from: rowid order, one decode per row, and
 // only the matches retained.
@@ -42,7 +38,7 @@ pub(package) fn no_top() -> Top { Top { col: -1, asc: true, k: 0, keys: #[], rid
 
 /// A [`Top`] keeping the `k` leading rows ordered by column `col`.
 pub(package) fn top_of(col: i64, asc: bool, k: i64) -> Top {
-    Top { col: col, asc: asc, k: k, keys: #[], rids: #[] }
+    Top { col, asc, k, keys: #[], rids: #[] }
 }
 
 // What a walk keeps from each row it visits: the columns the filter needs
@@ -71,11 +67,11 @@ pub(package) fn table(eng: &mut engine::Engine, def: &mut engine::TableDef, filt
     let mut probe = probe_width(filter)
     if want == Want::Top && top.col + 1 > probe { probe = top.col + 1 }
     let take = Take {
-        want: want
-        probe: probe
+        want
+        probe
         full: if want == Want::Values { def.cols.len() } else { 0 }
     }
-    let mut sink = Walk { matched: 0, rows: #[], top: top }
+    let mut sink = Walk { matched: 0, rows: #[], top }
     // A bare COUNT(*) is answered from the index, without building a key or
     // reading a row.
     if take.probe == 0 && take.full == 0 && want == Want::Count && filter.id_ops.len() == 0 {
@@ -209,7 +205,7 @@ fn keep(buf: Vec<u8>, start: i64, end: i64, rid: i64, filter: &mut filter::Filte
         Want::Ids => sink.rows.push(engine::Row { rowid: rid, vals: #[] })
         Want::Values => {
             if take.probe < take.full { vals = codec::decode_row_at(buf, start, end, take.full)? }
-            sink.rows.push(engine::Row { rowid: rid, vals: vals })
+            sink.rows.push(engine::Row { rowid: rid, vals })
         }
         Want::Top => offer(&mut sink.top, vals[sink.top.col], rid)
     }

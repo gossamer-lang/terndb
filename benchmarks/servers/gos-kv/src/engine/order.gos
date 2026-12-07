@@ -1,8 +1,4 @@
-use crate::engine
-use crate::codec
-use crate::kv
-use super::filter
-use super::scan
+use {crate::engine, crate::codec, crate::kv, super::filter, super::scan}
 
 // The rows a SELECT answers, in the order and window it asked for.
 //

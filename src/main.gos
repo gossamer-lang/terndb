@@ -1,5 +1,4 @@
-use std::{env, process}
-use crate::cli
+use {std::{env, process}, crate::cli}
 
 // terndb: a small structured key-value store with a light SQL front, embedded
 // in the process that uses it.

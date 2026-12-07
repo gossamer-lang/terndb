@@ -1,0 +1,326 @@
+use {crate::engine, crate::codec, crate::kv}
+
+// A unique constraint: no two rows of a table hold the same values in a set of
+// columns.
+//
+// As with an index, what the store keeps is the declaration; the values the
+// rows hold are gathered from the rows at every open, so the constraint is
+// never stale and never in the log. A row with NULL in any of the columns is
+// not held to it, as SQL has it: NULL equals nothing, itself included.
+
+/// One unique constraint and the rows that hold each value it covers.
+pub struct Unique {
+    pub table: String
+    /// The columns, as the table spells them, in the order they were declared.
+    pub cols: Vec<String>
+    /// Where each column sits in a row.
+    pub cis: Vec<i64>
+    /// The row holding each combination of values.
+    pub held: Map<Vec<codec::Value>, i64>
+}
+
+pub(package) fn declaration_key(table: String, cols: Vec<String>) -> String {
+    "unique/" + table + "/" + cols.join(",")
+}
+
+// The table and columns a `unique/<table>/<col>,<col>` key names, or an empty
+// table name when the key is not one.
+pub(package) fn split_key(key: String) -> (String, Vec<String>) {
+    let parts = key.splitn(3, "/")
+    if parts.len() != 3 || parts[0] != "unique" || parts[1] == "" || parts[2] == "" { return ("", #[]) }
+    (parts[1], parts[2].split(","))
+}
+
+/// The constraint on `table` over the columns `cols` names, in any order and
+/// any case, or -1. A constraint holds a set of columns to distinct values, so
+/// the order they were listed in does not tell two constraints apart.
+pub fn of(eng: &mut engine::Engine, table: String, cols: Vec<String>) -> i64 {
+    let want = column_set(cols)
+    let mut i: i64 = 0
+    while i < eng.uniques.len() {
+        if eng.uniques[i].table == table && column_set(eng.uniques[i].cols) == want { return i }
+        i += 1
+    }
+    -1
+}
+
+fn lowered(cols: Vec<String>) -> Vec<String> { cols.map(|c| c.to_lowercase()) }
+
+fn column_set(cols: Vec<String>) -> Vec<String> {
+    let mut set = lowered(cols)
+    set.sort()
+    set
+}
+
+// Whether any constraint covers `table`, which decides whether a write has to
+// keep the rows' values at hand.
+pub(package) fn covers(eng: &mut engine::Engine, table: String) -> bool {
+    eng.uniques.any(|u| u.table == table)
+}
+
+// Adds the constraint and gathers the values the table already holds, refusing
+// it when two rows already share them.
+pub(package) fn attach(eng: &mut engine::Engine, table: String, cols: Vec<String>, cis: Vec<i64>) -> Result<(), String> {
+    eng.uniques.push(Unique { table, cols, cis, held: {} })
+    let ux = eng.uniques.len() - 1
+    if let Err(e) = build(eng, ux) {
+        let _ = eng.uniques.remove(ux)
+        return Err(e)
+    }
+    Ok(())
+}
+
+// Drops the constraint on exactly `cols`.
+pub(package) fn detach(eng: &mut engine::Engine, table: String, cols: Vec<String>) {
+    let ux = of(eng, table, cols)
+    if ux >= 0 { let _ = eng.uniques.remove(ux) }
+}
+
+// Drops every constraint a table declared.
+pub(package) fn detach_table(eng: &mut engine::Engine, table: String) {
+    eng.uniques = eng.uniques.filter(|u| u.table != table)
+}
+
+// The constraints of `table` that name `col`, which a dropped column takes with it.
+pub(package) fn naming(eng: &mut engine::Engine, table: String, col: String) -> Vec<Vec<String>> {
+    let want = col.to_lowercase()
+    let mut out: Vec<Vec<String>> = #[]
+    for u in eng.uniques {
+        if u.table == table && lowered(u.cols).contains(want) { out.push(u.cols) }
+    }
+    out
+}
+
+fn build(eng: &mut engine::Engine, ux: i64) -> Result<(), String> {
+    let table = eng.uniques[ux].table
+    let mut width: i64 = 0
+    for ci in eng.uniques[ux].cis {
+        if ci + 1 > width { width = ci + 1 }
+    }
+    let tid = kv::rows::table_id(&mut eng.store, table)
+    let top = kv::rows::last_id(&mut eng.store, tid)
+    let mut cur = kv::rows::cursor(tid, 1)
+    for rid in 1..top + 1 {
+        let vals = match kv::rows::locate(&mut eng.store, &mut cur, rid) {
+            kv::rows::Place::Absent => continue
+            kv::rows::Place::Fault(e) => return Err(e)
+            kv::rows::Place::Resident(start, end) => codec::decode_row_at(eng.store.resident_bytes, start, end, width)
+            kv::rows::Place::Block(w, start, end) => codec::decode_row_at(cur.blocks[w], start, end, width)
+        }
+        let row = match vals {
+            Ok(v) => v
+            Err(_) => return Err("unique " + describe(eng.uniques[ux]) + ": row " + rid.to_string() + " is malformed")
+        }
+        let Some(k) = key(eng.uniques[ux], row) else { continue }
+        if let Some(other) = eng.uniques[ux].held.get(k) {
+            return Err(violation(eng.uniques[ux], k) + " (rows " + other.to_string() + " and " +
+                rid.to_string() + ")")
+        }
+        eng.uniques[ux].held[k] = rid
+    }
+    Ok(())
+}
+
+// The values a row is held to, or `None` when one of them is NULL. Values that
+// compare equal share one key, as they do in an index.
+fn key(u: Unique, vals: Vec<codec::Value>) -> Option<Vec<codec::Value>> {
+    let mut k: Vec<codec::Value> = #[]
+    for ci in u.cis {
+        if ci >= vals.len() || vals[ci].tag == codec::TAG_NIL { return None }
+        k.push(index::key_of(vals[ci]))
+    }
+    Some(k)
+}
+
+fn describe(u: Unique) -> String { u.table + " (" + u.cols.join(", ") + ")" }
+
+/// The text every refusal by a constraint begins with, so a caller can tell a
+/// duplicate from any other failure.
+pub const VIOLATION: String = "unique violation"
+
+fn violation(u: Unique, k: Vec<codec::Value>) -> String {
+    let shown = k.map(|v| if v.tag == codec::TAG_TEXT { "'" + v.s + "'" } else { v.to_string() })
+    VIOLATION + ": " + describe(u) + " already holds (" + shown.join(", ") + ")"
+}
+
+// Refuses rows about to be inserted into `table` when one repeats a value a row
+// already holds, or one another row of the same statement holds.
+pub(package) fn check_insert(eng: &mut engine::Engine, table: String, rows: Vec<Vec<codec::Value>>) -> Result<(), String> {
+    for u in eng.uniques {
+        if u.table != table { continue }
+        let mut seen: Map<Vec<codec::Value>, bool> = {}
+        for row in rows {
+            let Some(k) = key(u, row) else { continue }
+            if u.held.contains(k) || seen.contains(k) { return Err(violation(u, k)) }
+            seen[k] = true
+        }
+    }
+    Ok(())
+}
+
+// Refuses an update of `table` whose new values would repeat a value held by a
+// row the update leaves alone, or by another row it writes. `rids` are the rows
+// written and `after` their values once it lands.
+pub(package) fn check_update(eng: &mut engine::Engine, table: String, rids: Vec<i64>, after: Vec<Vec<codec::Value>>) -> Result<(), String> {
+    let mut written: Map<i64, bool> = {}
+    for rid in rids { written[rid] = true }
+    for u in eng.uniques {
+        if u.table != table { continue }
+        let mut seen: Map<Vec<codec::Value>, bool> = {}
+        for row in after {
+            let Some(k) = key(u, row) else { continue }
+            if let Some(holder) = u.held.get(k) {
+                if !written.contains(holder) { return Err(violation(u, k)) }
+            }
+            if seen.contains(k) { return Err(violation(u, k)) }
+            seen[k] = true
+        }
+    }
+    Ok(())
+}
+
+// Records a row that has just been written under every constraint of its table.
+pub(package) fn row_added(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
+    let mut ux: i64 = 0
+    while ux < eng.uniques.len() {
+        if eng.uniques[ux].table == table {
+            if let Some(k) = key(eng.uniques[ux], vals) { eng.uniques[ux].held[k] = rid }
+        }
+        ux += 1
+    }
+}
+
+// Forgets a row that is about to be replaced or removed.
+pub(package) fn row_removed(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
+    let mut ux: i64 = 0
+    while ux < eng.uniques.len() {
+        if eng.uniques[ux].table == table {
+            if let Some(k) = key(eng.uniques[ux], vals) {
+                if eng.uniques[ux].held.get(k) == Some(rid) { let _ = eng.uniques[ux].held.remove(k) }
+            }
+        }
+        ux += 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs
+    use crate::engine
+
+    fn fresh(name: String) -> String {
+        let dir = "/tmp/terndb_engine_test/" + name
+        let _ = fs::remove_dir_all(dir)
+        let _ = fs::create_dir_all(dir)
+        dir
+    }
+
+    fn opened(dir: String) -> engine::Engine {
+        engine::open(dir, false).unwrap_or_else(|e| panic("open " + dir + ": " + e))
+    }
+
+    fn run(eng: &mut engine::Engine, src: String) -> i64 {
+        match eng.exec(src) {
+            Ok(res) => res.count
+            Err(e) => panic(src + " -> " + e)
+        }
+    }
+
+    fn refused(eng: &mut engine::Engine, src: String) -> String {
+        match eng.exec(src) {
+            Ok(_) => panic(src + " was accepted")
+            Err(e) => e
+        }
+    }
+
+    fn names(eng: &mut engine::Engine) -> Vec<String> {
+        match eng.exec("SELECT name FROM users ORDER BY name") {
+            Ok(res) => res.rows.map(|r| r.vals[0].to_string())
+            Err(e) => panic(e)
+        }
+    }
+
+    #[test]
+    fn a_unique_column_refuses_a_value_another_row_holds() {
+        let dir = fresh("unique_one")
+        let mut eng = opened(dir)
+        assert_eq(run(&mut eng, "CREATE TABLE users (email TEXT, name TEXT)"), 0)
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX ON users (email)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO users VALUES ('a@x', 'ann')"), 1)
+        let e = refused(&mut eng, "INSERT INTO users VALUES ('a@x', 'bob')")
+        assert(e.starts_with(super::VIOLATION), e)
+        assert_eq(e, "unique violation: users (email) already holds ('a@x')")
+        // Two rows of one statement that repeat each other land neither.
+        let _ = refused(&mut eng, "INSERT INTO users VALUES ('b@x', 'bob'), ('b@x', 'bea')")
+        assert_eq(names(&mut eng), #["ann"])
+        // NULL equals nothing, so any number of rows may leave the column empty.
+        assert_eq(run(&mut eng, "INSERT INTO users (name) VALUES ('cy'), ('di')"), 2)
+        assert_eq(run(&mut eng, "INSERT INTO users VALUES ('b@x', 'bob')"), 1)
+        let _ = refused(&mut eng, "UPDATE users SET email = 'a@x' WHERE name = 'bob'")
+        assert_eq(run(&mut eng, "UPDATE users SET email = 'a@x' WHERE name = 'ann'"), 1, "a row may keep its own value")
+        assert_eq(run(&mut eng, "DELETE FROM users WHERE name = 'ann'"), 1)
+        assert_eq(run(&mut eng, "UPDATE users SET email = 'a@x' WHERE name = 'bob'"), 1, "a deleted row frees its value")
+        assert(eng.sync().is_ok())
+
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        let _ = refused(&mut again, "INSERT INTO users VALUES ('a@x', 'eve')")
+        assert_eq(run(&mut again, "DROP UNIQUE INDEX ON users (email)"), 0)
+        assert_eq(run(&mut again, "INSERT INTO users VALUES ('a@x', 'eve')"), 1)
+        assert_eq(run(&mut again, "DROP UNIQUE INDEX IF EXISTS ON users (email)"), 0)
+        let _ = refused(&mut again, "DROP UNIQUE INDEX ON users (email)")
+    }
+
+    #[test]
+    fn an_update_of_many_rows_may_not_give_two_of_them_one_value() {
+        let mut eng = opened(fresh("unique_update_many"))
+        assert_eq(run(&mut eng, "CREATE TABLE users (email TEXT, name TEXT)"), 0)
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX ON users (email)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO users VALUES ('a@x', 'ann'), ('b@x', 'bob')"), 2)
+        let _ = refused(&mut eng, "UPDATE users SET email = 'c@x'")
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE email = 'c@x'"), 0, "the refused update wrote nothing")
+    }
+
+    #[test]
+    fn a_unique_pair_refuses_only_the_whole_pair() {
+        let mut eng = opened(fresh("unique_pair"))
+        assert_eq(run(&mut eng, "CREATE TABLE users (org TEXT, name TEXT)"), 0)
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX IF NOT EXISTS ON users (org, name)"), 0)
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX IF NOT EXISTS ON users (ORG, Name)"), 0)
+        let _ = refused(&mut eng, "CREATE UNIQUE INDEX ON users (name, org)")
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX IF NOT EXISTS ON users (name, org)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO users VALUES ('o1', 'ann'), ('o2', 'ann'), ('o1', 'bob')"), 3)
+        let e = refused(&mut eng, "INSERT INTO users VALUES ('o2', 'ann')")
+        assert_eq(e, "unique violation: users (org, name) already holds ('o2', 'ann')")
+    }
+
+    #[test]
+    fn a_constraint_the_rows_already_break_is_refused() {
+        let dir = fresh("unique_broken")
+        let mut eng = opened(dir)
+        assert_eq(run(&mut eng, "CREATE TABLE users (email TEXT, name TEXT)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO users VALUES ('a@x', 'ann'), ('a@x', 'bob')"), 2)
+        let e = refused(&mut eng, "CREATE UNIQUE INDEX ON users (email)")
+        assert(e.starts_with(super::VIOLATION), e)
+        assert_eq(run(&mut eng, "INSERT INTO users VALUES ('a@x', 'cy')"), 1, "nothing was declared")
+        assert(eng.sync().is_ok())
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        assert_eq(run(&mut again, "SELECT * FROM users"), 3)
+    }
+
+    #[test]
+    fn dropping_a_table_drops_its_constraints() {
+        let dir = fresh("unique_drop_table")
+        let mut eng = opened(dir)
+        assert_eq(run(&mut eng, "CREATE TABLE users (email TEXT, name TEXT)"), 0)
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX ON users (email)"), 0)
+        assert_eq(run(&mut eng, "DROP TABLE users"), 0)
+        assert_eq(run(&mut eng, "CREATE TABLE users (email TEXT, name TEXT)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO users VALUES ('a@x', 'ann'), ('a@x', 'bob')"), 2)
+        assert(eng.sync().is_ok())
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        assert_eq(run(&mut again, "SELECT * FROM users"), 2)
+    }
+}

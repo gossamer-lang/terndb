@@ -1,0 +1,7 @@
+[project]
+id = "terndb.db/example-sql-driver"
+version = "0.4.0"
+gossamer-version = "^v0.90.0"
+
+[dependencies]
+"terndb.db/terndb" = { path = "../.." }

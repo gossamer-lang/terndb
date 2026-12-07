@@ -1,6 +1,4 @@
-use std::{env, fs, process}
-use terndb::codec::Value
-use terndb::engine
+use {std::{env, fs, process}, terndb::codec::Value, terndb::engine}
 
 // Create, read, update and delete, through the statement layer.
 //
@@ -32,6 +30,13 @@ fn main() {
 }
 
 fn run(dir: String) -> Result<(), String> {
+    write(dir)?
+    reopen(dir)
+}
+
+// Every statement against one engine, which is gone once this returns: a
+// directory admits one writer, so the reopen after it is a restart.
+fn write(dir: String) -> Result<(), String> {
     let mut db = engine::open(dir)?
 
     // CREATE. The guard answers for a table already there, so a program may
@@ -90,9 +95,11 @@ fn run(dir: String) -> Result<(), String> {
     // reclaiming space on demand rather than for keeping the store healthy.
     step(&mut db, "COMPACT")?
 
-    db.sync()?
+    db.sync()
+}
 
-    // A second engine over the same directory, as a restart would open it.
+// A second engine over the same directory, as a restart would open it.
+fn reopen(dir: String) -> Result<(), String> {
     println("")
     println("-- reopened --")
     let mut again = engine::open(dir)?

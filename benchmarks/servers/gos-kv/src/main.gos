@@ -1,5 +1,4 @@
-use std::{env, http, process}
-use std::http::router
+use {std::{env, http, process}, std::http::router}
 
 // terndb's key-value layer behind a GET endpoint, with no SQL above it.
 //
@@ -40,7 +39,7 @@ fn serve_forever(addr: String, dir: String) -> Result<(), String> {
     let mut st = kv::open(dir, read_only: true)?
     let tid = kv::rows::open_table(&mut st, "users")
     let keys = st.len()
-    let mut users = Users { store: st, tid: tid, keys: codec::json::render_plan(#["name", "email", "score", "active"]) }
+    let mut users = Users { store: st, tid, keys: codec::json::render_plan(#["name", "email", "score", "active"]) }
     println("bench-kv on {}, serving {} ({} keys)", addr, dir, keys)
     let routes = router::Router::new()
         .get("/health", |_req, _p| http::Response::text(200, "ok"))

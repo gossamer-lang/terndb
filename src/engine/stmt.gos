@@ -1,9 +1,4 @@
-use crate::engine
-use crate::codec
-use crate::kv
-use crate::sql
-use super::scan
-use super::order
+use {crate::engine, crate::codec, crate::kv, crate::sql, super::scan, super::order}
 
 // One statement carried out against the store, from the `Stmt` the parser
 // produced.
@@ -14,7 +9,7 @@ pub(package) fn create(eng: &mut engine::Engine, name: String, cols: Vec<(String
         if if_not_exists { return Ok(engine::empty_result()) }
         return Err("table already exists: " + name)
     }
-    let mut def = engine::TableDef { name: name, cols: #[], tags: #[] }
+    let mut def = engine::TableDef { name, cols: #[], tags: #[] }
     for (col, tag) in cols {
         def.cols.push(col)
         def.tags.push(tag)
@@ -26,6 +21,7 @@ pub(package) fn create(eng: &mut engine::Engine, name: String, cols: Vec<(String
     // fellow readers are reading.
     let _ = kv::rows::open_table(&mut eng.store, name)
     eng.next_rowid.insert(name, 1)
+    eng.schema_gen += 1
     Ok(engine::empty_result())
 }
 
@@ -42,6 +38,7 @@ pub(package) fn create_index(eng: &mut engine::Engine, table: String, col: Strin
     // here and again at every open, so it is never stale and never in the log.
     eng.store.put(index::declaration_key(table, name), #[])?
     index::attach(eng, table, name, ci)?
+    eng.schema_gen += 1
     Ok(engine::empty_result())
 }
 
@@ -72,6 +69,10 @@ pub(package) fn drop_table(eng: &mut engine::Engine, table: String, if_exists: b
         let key = index::declaration_key(table, col)
         if eng.store.contains(key) { declarations.push(key) }
     }
+    for u in eng.uniques {
+        if u.table == table { declarations.push(unique::declaration_key(table, u.cols)) }
+    }
+    if eng.store.contains(engine::seq_key(table)) { declarations.push(engine::seq_key(table)) }
     kv::batch::begin(&mut eng.store)?
     for rid in ids {
         if let Err(e) = kv::rows::remove(&mut eng.store, tid, rid) {
@@ -88,8 +89,10 @@ pub(package) fn drop_table(eng: &mut engine::Engine, table: String, if_exists: b
     }
     kv::batch::commit(&mut eng.store)?
     index::detach_table(eng, table)
+    unique::detach_table(eng, table)
     eng.tables.remove(table)
     eng.next_rowid.remove(table)
+    eng.schema_gen += 1
     engine::affected(ids.len())
 }
 
@@ -105,7 +108,69 @@ pub(package) fn drop_index(eng: &mut engine::Engine, table: String, col: String,
     }
     eng.store.delete(index::declaration_key(table, name))?
     index::detach(eng, table, name)
+    eng.schema_gen += 1
     Ok(engine::empty_result())
+}
+
+/// Declares that no two rows of `table` hold the same values in `cols`.
+///
+/// The rows already there are checked first, so a table that breaks the
+/// constraint is refused rather than left holding a promise it does not keep.
+pub(package) fn create_unique(eng: &mut engine::Engine, table: String, cols: Vec<String>, if_not_exists: bool) -> Result<engine::QueryResult, String> {
+    engine::read_only_refuses(eng)?
+    let mut def = engine::get_def(eng, table)?
+    let mut names: Vec<String> = #[]
+    let mut cis: Vec<i64> = #[]
+    for c in cols {
+        let ci = schema::col_index(&mut def, c)?
+        names.push(def.cols[ci])
+        cis.push(ci)
+    }
+    if unique::of(eng, table, names) >= 0 {
+        if if_not_exists { return Ok(engine::empty_result()) }
+        return Err("create unique index: " + table + " (" + names.join(", ") + ") is already unique")
+    }
+    unique::attach(eng, table, names, cis)?
+    if let Err(e) = eng.store.put(unique::declaration_key(table, names), #[]) {
+        unique::detach(eng, table, names)
+        return Err(e)
+    }
+    eng.schema_gen += 1
+    Ok(engine::empty_result())
+}
+
+/// Removes a unique constraint, leaving the rows as they are.
+pub(package) fn drop_unique(eng: &mut engine::Engine, table: String, cols: Vec<String>, if_exists: bool) -> Result<engine::QueryResult, String> {
+    engine::read_only_refuses(eng)?
+    let _ = engine::get_def(eng, table)?
+    let ux = unique::of(eng, table, cols)
+    if ux < 0 {
+        if if_exists { return Ok(engine::empty_result()) }
+        return Err("drop unique index: " + table + " (" + cols.join(", ") + ") is not unique")
+    }
+    let names = eng.uniques[ux].cols
+    eng.store.delete(unique::declaration_key(table, names))?
+    unique::detach(eng, table, names)
+    eng.schema_gen += 1
+    Ok(engine::empty_result())
+}
+
+// Whether a write to `table` has to keep its rows' values at hand: an index or
+// a unique constraint files them.
+fn tracked(eng: &mut engine::Engine, table: String) -> bool {
+    index::covers(eng, table) || unique::covers(eng, table)
+}
+
+// Files a row that has just landed under every index and constraint of its table.
+fn filed(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
+    index::row_added(eng, table, rid, vals)
+    unique::row_added(eng, table, rid, vals)
+}
+
+// Takes a row about to be replaced or removed out of every index and constraint.
+fn unfiled(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
+    index::row_removed(eng, table, rid, vals)
+    unique::row_removed(eng, table, rid, vals)
 }
 
 pub(package) fn insert(eng: &mut engine::Engine, table: String, cols: Vec<String>, rows: Vec<Vec<codec::Value>>) -> Result<engine::QueryResult, String> {
@@ -120,7 +185,7 @@ pub(package) fn insert(eng: &mut engine::Engine, table: String, cols: Vec<String
     let mut encoded: Vec<Vec<u8>> = #[]
     // An indexed table needs the rows themselves once they are written, so they
     // are kept here rather than decoded back out of what was encoded.
-    let indexed = index::covers(eng, table)
+    let indexed = tracked(eng, table)
     let mut narrowed: Vec<Vec<codec::Value>> = #[]
     for invals in rows {
         let wanted = if picks.len() > 0 { picks.len() } else { def.cols.len() }
@@ -142,6 +207,7 @@ pub(package) fn insert(eng: &mut engine::Engine, table: String, cols: Vec<String
         encoded.push(schema::encode_row(vals))
         if indexed { narrowed.push(vals) }
     }
+    unique::check_insert(eng, table, narrowed)?
     // Every row of the statement lands together or not at all.
     let first_rid = eng.next_rowid.get(table).unwrap_or(1)
     let mut rid = first_rid
@@ -158,9 +224,11 @@ pub(package) fn insert(eng: &mut engine::Engine, table: String, cols: Vec<String
     // The indexes follow the commit, so a statement that failed to land leaves
     // them describing the rows that are actually there.
     for r in 0..narrowed.len() {
-        index::row_added(eng, table, first_rid + r, narrowed[r])
+        filed(eng, table, first_rid + r, narrowed[r])
     }
-    engine::affected(encoded.len())
+    let mut res = engine::affected(encoded.len())?
+    if rid > first_rid { res.last_rowid = Some(rid - 1) }
+    Ok(res)
 }
 
 pub(package) fn select(eng: &mut engine::Engine, q: sql::Query) -> Result<engine::QueryResult, String> {
@@ -240,7 +308,7 @@ fn project(def: &mut engine::TableDef, cols: Vec<String>, kept: Vec<engine::Row>
     for row in kept {
         let mut vals: Vec<codec::Value> = #[]
         for i in picks { vals.push(row.vals[i]) }
-        projected.push(engine::Row { rowid: row.rowid, vals: vals })
+        projected.push(engine::Row { rowid: row.rowid, vals })
     }
     Ok(engine::QueryResult { cols: out_cols, rows: projected, count: projected.len() })
 }
@@ -259,7 +327,7 @@ pub(package) fn update(eng: &mut engine::Engine, table: String, sets: Vec<(Strin
     }
     let hits = scan::table(eng, &mut def, filter, scan::Want::Values, -1, false, scan::no_top())?.rows
     let tid = kv::rows::table_id(&mut eng.store, table)
-    let indexed = index::covers(eng, table)
+    let indexed = tracked(eng, table)
     let mut writes: Vec<(i64, Vec<u8>)> = #[]
     let mut before: Vec<Vec<codec::Value>> = #[]
     let mut after: Vec<Vec<codec::Value>> = #[]
@@ -270,6 +338,9 @@ pub(package) fn update(eng: &mut engine::Engine, table: String, sets: Vec<(Strin
         if indexed { after.push(vals) }
         writes.push((row.rowid, schema::encode_row(vals)))
     }
+    if unique::covers(eng, table) {
+        unique::check_update(eng, table, writes.map(|w| w.0), after)?
+    }
     kv::batch::begin(&mut eng.store)?
     for (rid, bytes) in writes {
         if let Err(e) = kv::rows::write(&mut eng.store, tid, rid, bytes) {
@@ -279,8 +350,10 @@ pub(package) fn update(eng: &mut engine::Engine, table: String, sets: Vec<(Strin
     kv::batch::commit(&mut eng.store)?
     // A row moves between chains once its new value is the one on disk.
     for w in 0..before.len() {
-        index::row_removed(eng, table, writes[w].0, before[w])
-        index::row_added(eng, table, writes[w].0, after[w])
+        unfiled(eng, table, writes[w].0, before[w])
+    }
+    for w in 0..after.len() {
+        filed(eng, table, writes[w].0, after[w])
     }
     engine::affected(writes.len())
 }
@@ -291,7 +364,7 @@ pub(package) fn delete(eng: &mut engine::Engine, table: String, conds: Vec<sql::
     let filter = filter::compile(&mut def, conds)?
     // A delete needs the row ids alone, unless an index has to be told which
     // values are going, in which case it needs the rows as well.
-    let indexed = index::covers(eng, table)
+    let indexed = tracked(eng, table)
     let want = if indexed { scan::Want::Values } else { scan::Want::Ids }
     let hits = scan::table(eng, &mut def, filter, want, -1, false, scan::no_top())?.rows
     let tid = kv::rows::table_id(&mut eng.store, table)
@@ -301,15 +374,23 @@ pub(package) fn delete(eng: &mut engine::Engine, table: String, conds: Vec<sql::
         ids.push(row.rowid)
         if indexed { gone.push(row.vals) }
     }
+    // The highest rowid the table gave out is written down when its row goes,
+    // since the row's records are all that kept it until a merge drops them.
+    let top = eng.next_rowid.get(table).unwrap_or(1) - 1
     kv::batch::begin(&mut eng.store)?
     for rid in ids {
         if let Err(e) = kv::rows::remove(&mut eng.store, tid, rid) {
             return Err(kv::batch::undo(&mut eng.store, e))
         }
     }
+    if top > 0 && ids.contains(top) {
+        if let Err(e) = eng.store.put(engine::seq_key(table), codec::encode(codec::Value::int(top))) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
     kv::batch::commit(&mut eng.store)?
     for d in 0..gone.len() {
-        index::row_removed(eng, table, ids[d], gone[d])
+        unfiled(eng, table, ids[d], gone[d])
     }
     engine::affected(ids.len())
 }
@@ -441,7 +522,7 @@ mod tests {
                     let src = "SELECT * FROM t WHERE b = true ORDER BY " + col + dir +
                         " LIMIT " + limit.to_string() + " OFFSET " + offset.to_string()
                     let mut want: Vec<Vec<String>> = #[]
-                    for i in offset..min(offset + limit, whole.len()) { want.push(whole[i]) }
+                    for i in offset..(offset + limit).min(whole.len()) { want.push(whole[i]) }
                     assert_eq(rows(&mut eng, src), want, src)
                     let res = cache.exec(&mut eng, src).unwrap_or_else(|e| panic(src + " -> " + e))
                     assert_eq(res.count, want.len(), "prepared: " + src)
@@ -580,6 +661,7 @@ mod tests {
         bytes[at] = 88u8
         assert(fs::write(path, bytes).is_ok())
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         match after.exec("SELECT v FROM t") {
             Ok(_) => assert(false, "a walk over a row it cannot read must report it")

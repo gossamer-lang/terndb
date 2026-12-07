@@ -84,7 +84,7 @@ fn take_string(src: String, i: i64, toks: &mut Vec<sql::Tok>) -> i64 {
                 p += 2
                 continue
             }
-            toks.push(sql::Tok { kind: sql::T_STR, text: text })
+            toks.push(sql::Tok { kind: sql::T_STR, text })
             return p + 1
         }
         if ch == '\\' && p + 1 < n {
@@ -135,7 +135,7 @@ fn take_number(src: String, i: i64, negative: bool, toks: &mut Vec<sql::Tok>) ->
             break
         }
     }
-    toks.push(sql::Tok { kind: if isfloat { sql::T_FLOAT } else { sql::T_INT }, text: text })
+    toks.push(sql::Tok { kind: if isfloat { sql::T_FLOAT } else { sql::T_INT }, text })
     p
 }
 

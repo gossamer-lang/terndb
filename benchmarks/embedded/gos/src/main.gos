@@ -64,7 +64,7 @@ fn report(target: String, run: Run) -> String {
     let secs = (run.elapsed_ms as f64) / 1000.0
     let qps = if secs > 0.0 { (run.queries as f64) / secs } else { 0.0 }
     let ns = if run.queries > 0 { (run.elapsed_ms as f64) * 1000000.0 / (run.queries as f64) } else { 0.0 }
-    format("{{\"target\":\"{}\",\"queries\":{},\"seconds\":{:.3},\"qps\":{:.1},\"ns_per_query\":{:.1},\"bytes\":{}}}",
+    format("{{\"target\":\"{}\",\"queries\":{},\"seconds\":{:.3},\"qps\":{:.1},\"ns_per_query\":{:.1},\"bytes\":{}}}"
         target, run.queries, secs, qps, ns, run.bytes)
 }
 
@@ -101,7 +101,7 @@ fn run_sql(dir: String, rows: i64, seconds: i64) -> Result<Run, String> {
         queries += BATCH
         if time::monotonic_ms() >= deadline { break }
     }
-    Ok(Run { queries: queries, elapsed_ms: time::monotonic_ms() - start, bytes: bytes })
+    Ok(Run { queries, elapsed_ms: time::monotonic_ms() - start, bytes })
 }
 
 fn run_kv(dir: String, rows: i64, seconds: i64) -> Result<Run, String> {
@@ -132,7 +132,7 @@ fn run_kv(dir: String, rows: i64, seconds: i64) -> Result<Run, String> {
         queries += BATCH
         if time::monotonic_ms() >= deadline { break }
     }
-    Ok(Run { queries: queries, elapsed_ms: time::monotonic_ms() - start, bytes: bytes })
+    Ok(Run { queries, elapsed_ms: time::monotonic_ms() - start, bytes })
 }
 
 /// One keyed read rendered as JSON into `body`; the byte count is what the

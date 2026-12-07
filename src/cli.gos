@@ -1,6 +1,4 @@
-use std::io
-use crate::engine
-use crate::bench
+use {std::io, crate::engine, crate::bench}
 
 // The command line: what each command takes, what it prints, and what it
 // leaves with.

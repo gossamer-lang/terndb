@@ -1,6 +1,4 @@
-use crate::kv
-use super::log
-use super::rows
+use {crate::kv, super::log, super::rows}
 
 // Batches: a group of records the log makes visible together.
 //
@@ -182,6 +180,7 @@ mod tests {
         assert_eq(st.cur_off, mark, "the log rewound over the batch")
 
         assert(st.put("after", #[4u8]).is_ok())
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.len(), 2)
         assert_eq(must_get(&mut again, "keep"), #[1u8])
@@ -200,6 +199,7 @@ mod tests {
         // The process stops here: the records are on disk, the commit is not.
         let committed_end = st.batch_start
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(after.len(), 1, "an uncommitted batch is not replayed")
         assert(matches(after.get("orphan1"), kv::Read::Absent))
@@ -224,6 +224,7 @@ mod tests {
         assert(matches(st.get("old"), kv::Read::Absent))
         assert_eq(must_get(&mut st, "new"), #[2u8])
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert(matches(after.get("old"), kv::Read::Absent))
         assert_eq(must_get(&mut after, "new"), #[2u8])
@@ -249,6 +250,7 @@ mod tests {
         assert(super::rollback(&mut st).is_ok())
         assert_eq(fs::file_size(kv::log::data_path(dir, st.gen)), mark)
         assert_eq(st.len(), 1)
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.len(), 1)
         assert_eq(must_get(&mut again, "keep"), #[1u8])
@@ -264,12 +266,14 @@ mod tests {
         fill_past_flush(&mut st, tid)
         assert(st.sync().is_ok())
         // The process stops here, with part of the batch on disk.
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(after.len(), 1, "no row of the batch is replayed")
         assert_eq(after.faults.len(), 0, "an unfinished batch is not a fault")
         // A write shorter than the abandoned batch leaves its tail behind it,
         // which the next open must not read as a damaged record.
         assert(after.put("next", #[2u8]).is_ok())
+        assert(after.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.len(), 2)
         assert_eq(again.faults, #[])
@@ -293,8 +297,10 @@ mod tests {
         // The process stops. The next write - an 11-byte header, a one-byte key
         // and a three-byte value, then an 11-byte commit - ends exactly where
         // that header begins.
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert(after.put("n", #[1u8, 2, 3]).is_ok())
+        assert(after.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.faults, #[], "an abandoned batch is not a damaged log")
         assert_eq(again.len(), 2)
@@ -313,6 +319,7 @@ mod tests {
         assert(matches(st.get("lost"), kv::Read::Absent))
         st.data = writable
         assert(st.put("after", #[3u8]).is_ok(), "the store takes writes again")
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.len(), 2)
         assert(matches(again.get("lost"), kv::Read::Absent))

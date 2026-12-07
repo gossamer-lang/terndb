@@ -1,8 +1,4 @@
-use std::fs
-use std::sync
-use crate::engine
-use crate::kv
-use crate::codec
+use {std::fs, std::sync, crate::engine, crate::kv, crate::codec}
 
 // End-to-end coverage for terndb: the library as a caller reaches it, the
 // durability contract across reopens and compaction, and a store answered by
@@ -91,6 +87,7 @@ mod tests {
         let _ = transcript(&mut eng, demo_script())
         assert(eng.sync().is_ok())
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(transcript(&mut again, #["SELECT name, score FROM users ORDER BY name"])
             #["name|score", "alice|1.5", "bob|9.5"])
@@ -109,6 +106,7 @@ mod tests {
 
         let want = #["a|b|c|d|e|f|g|h|i", "-128|-32768|-2147483648|1234567890123|1.5|-2.25|héllo 🌍|true|2023-11-14T22:13:20.123Z"]
         assert_eq(transcript(&mut eng, #["SELECT * FROM t"]), want)
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(transcript(&mut again, #["SELECT * FROM t"]), want, "the encoding round-trips through the file")
     }
@@ -125,8 +123,12 @@ mod tests {
             let mut eng = opened(dir)
             let _ = transcript(&mut eng, #[src])
             assert(eng.sync().is_ok())
+            // A restart is the writer gone and another taking its place, so what
+            // the first one saw is taken down before the second opens.
+            let before = eng.table_names()
+            assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
             let mut reopened = opened(dir)
-            assert_eq(reopened.table_names(), eng.table_names()
+            assert_eq(reopened.table_names(), before
                 "the catalogue after " + done.len().to_string() + " statements")
         }
     }
@@ -167,6 +169,7 @@ mod tests {
         assert_eq(transcript(&mut eng, #["SELECT COUNT(*) FROM t"]), before)
         assert_eq(transcript(&mut eng, #["SELECT v FROM t ORDER BY id LIMIT 1"]), #["v", "rewritten"])
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(transcript(&mut again, #["SELECT COUNT(*) FROM t"]), before)
     }
@@ -188,6 +191,7 @@ mod tests {
         assert(whole.len() > 10)
         assert(fs::write(path, whole.slice(0, whole.len() - 5).unwrap_or(#[])).is_ok())
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(transcript(&mut after, #["SELECT v FROM t ORDER BY v"]), #["v", "first"]
             "the statements that committed are intact and the interrupted one is gone")
@@ -215,6 +219,7 @@ mod tests {
         // Cut the commit record off the end of the batch.
         assert(fs::write(path, after_insert.slice(0, after_insert.len() - 11).unwrap_or(#[])).is_ok())
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut reopened = opened(dir)
         assert_eq(transcript(&mut reopened, #["SELECT v FROM t"]), #["v", "kept"]
             "not one row of the interrupted statement is visible")

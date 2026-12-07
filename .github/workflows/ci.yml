@@ -18,7 +18,7 @@ jobs:
     name: Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Gossamer
         run: |
@@ -41,7 +41,7 @@ jobs:
     name: Tier parity and server soak
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # `gos build --release` shells out to llc / opt / clang, and links
       # the release binary statically against musl. The distribution

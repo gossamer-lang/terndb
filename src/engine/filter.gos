@@ -1,6 +1,4 @@
-use crate::engine
-use crate::codec
-use crate::sql
+use {crate::engine, crate::codec, crate::sql}
 
 // A WHERE clause resolved against one table: the column's index, the operator,
 // and the literal already narrowed to that column's type.

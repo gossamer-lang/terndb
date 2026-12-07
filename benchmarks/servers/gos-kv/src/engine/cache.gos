@@ -1,7 +1,4 @@
-use crate::engine
-use crate::codec
-use crate::kv
-use crate::sql
+use {crate::engine, crate::codec, crate::kv, crate::sql}
 
 // The plans one caller keeps: a statement is normalised to its shape, planned
 // once, and then run with the literals it carried as arguments.
@@ -30,6 +27,8 @@ pub struct Plans {
 pub struct KvTable {
     pub tid: i64
     pub keys: codec::json::RenderPlan
+    /// The engine's schema generation the entry was resolved under.
+    pub gen: i64
 }
 
 /// An INSERT parsed once: the table it names and the rows it writes, with a
@@ -52,11 +51,11 @@ impl Plans {
     /// An empty plan cache.
     pub fn new() -> Plans {
         Plans {
-            by_shape: Map::new()
+            by_shape: {}
             plans: #[]
-            by_insert: Map::new()
+            by_insert: {}
             inserts: #[]
-            by_kv: Map::new()
+            by_kv: {}
             kv_tables: #[]
         }
     }
@@ -98,12 +97,20 @@ impl Plans {
         let idx = match self.by_kv.get(table) {
             Some(k) => k
             None => {
-                let def = engine::get_def(eng, table)?
-                let tid = kv::rows::open_table(&mut eng.store, table)
-                self.kv_tables.push(KvTable { tid: tid, keys: codec::json::render_plan(def.cols) })
+                self.kv_tables.push(KvTable { tid: -1, keys: codec::json::render_plan(#[]), gen: -1 })
                 let k = self.kv_tables.len() - 1
                 self.by_kv.insert(table, k)
                 k
+            }
+        }
+        // A statement that changed the catalogue since the entry was resolved may
+        // have replaced the table, so its row index and columns are looked up again.
+        if self.kv_tables[idx].gen != eng.schema_gen {
+            let def = engine::get_def(eng, table)?
+            self.kv_tables[idx] = KvTable {
+                tid: kv::rows::open_table(&mut eng.store, table)
+                keys: codec::json::render_plan(def.cols)
+                gen: eng.schema_gen
             }
         }
         // A row in a generation the store holds is rendered where it lies, which is
@@ -186,7 +193,7 @@ fn compile_insert(shape: String) -> Result<InsertPlan, String> {
                     if v.tag == codec::TAG_PARAM && v.i + 1 > arity { arity = v.i + 1 }
                 }
             }
-            Ok(InsertPlan { table: table, cols: cols, rows: rows, arity: arity })
+            Ok(InsertPlan { table, cols, rows, arity })
         }
         _ => Err("only an INSERT can be prepared this way")
     }

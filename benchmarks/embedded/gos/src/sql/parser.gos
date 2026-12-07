@@ -1,6 +1,4 @@
-use crate::codec
-use crate::sql
-use super::lexer
+use {crate::codec, crate::sql, super::lexer}
 
 // The parser: recursive descent over the token stream, one statement per call.
 
@@ -25,15 +23,24 @@ fn parse_stmt(p: &mut Parser) -> Result<sql::Stmt, String> {
     let kw = take_word(p)?.to_uppercase()
     if kw == "CREATE" { return parse_create(p) }
     if kw == "DROP" { return parse_drop(p) }
+    if kw == "ALTER" { return parse_alter(p) }
     if kw == "INSERT" { return parse_insert(p) }
     if kw == "SELECT" { return parse_select(p) }
     if kw == "UPDATE" { return parse_update(p) }
     if kw == "DELETE" { return parse_delete(p) }
     if kw == "COMPACT" { return Ok(sql::Stmt::Compact) }
-    Err("parse: expected CREATE, DROP, INSERT, SELECT, UPDATE, DELETE or COMPACT, got '" + kw + "'")
+    Err("parse: expected CREATE, ALTER, DROP, INSERT, SELECT, UPDATE, DELETE or COMPACT, got '" + kw + "'")
 }
 
 fn parse_create(p: &mut Parser) -> Result<sql::Stmt, String> {
+    if take_word_opt(p, "UNIQUE") {
+        expect_word(p, "INDEX")?
+        let guarded = take_if_not_exists(p)?
+        expect_word(p, "ON")?
+        let table = take_word(p)?
+        let cols = take_col_list(p)?
+        return Ok(sql::Stmt::CreateUnique { table, cols, if_not_exists: guarded })
+    }
     if take_word_opt(p, "INDEX") {
         let guarded = take_if_not_exists(p)?
         expect_word(p, "ON")?
@@ -41,7 +48,7 @@ fn parse_create(p: &mut Parser) -> Result<sql::Stmt, String> {
         expect_punct(p, "(")?
         let col = take_word(p)?
         expect_punct(p, ")")?
-        return Ok(sql::Stmt::CreateIndex { table: table, col: col, if_not_exists: guarded })
+        return Ok(sql::Stmt::CreateIndex { table, col, if_not_exists: guarded })
     }
     expect_word(p, "TABLE")?
     let guarded = take_if_not_exists(p)?
@@ -61,10 +68,18 @@ fn parse_create(p: &mut Parser) -> Result<sql::Stmt, String> {
         break
     }
     expect_punct(p, ")")?
-    Ok(sql::Stmt::Create { name: name, cols: cols, if_not_exists: guarded })
+    Ok(sql::Stmt::Create { name, cols, if_not_exists: guarded })
 }
 
 fn parse_drop(p: &mut Parser) -> Result<sql::Stmt, String> {
+    if take_word_opt(p, "UNIQUE") {
+        expect_word(p, "INDEX")?
+        let guarded = take_if_exists(p)?
+        expect_word(p, "ON")?
+        let table = take_word(p)?
+        let cols = take_col_list(p)?
+        return Ok(sql::Stmt::DropUnique { table, cols, if_exists: guarded })
+    }
     if take_word_opt(p, "INDEX") {
         let guarded = take_if_exists(p)?
         expect_word(p, "ON")?
@@ -72,12 +87,50 @@ fn parse_drop(p: &mut Parser) -> Result<sql::Stmt, String> {
         expect_punct(p, "(")?
         let col = take_word(p)?
         expect_punct(p, ")")?
-        return Ok(sql::Stmt::DropIndex { table: table, col: col, if_exists: guarded })
+        return Ok(sql::Stmt::DropIndex { table, col, if_exists: guarded })
     }
     expect_word(p, "TABLE")?
     let guarded = take_if_exists(p)?
     let table = take_word(p)?
-    Ok(sql::Stmt::Drop { table: table, if_exists: guarded })
+    Ok(sql::Stmt::Drop { table, if_exists: guarded })
+}
+
+fn parse_alter(p: &mut Parser) -> Result<sql::Stmt, String> {
+    expect_word(p, "TABLE")?
+    let table = take_word(p)?
+    if take_word_opt(p, "ADD") {
+        let _ = take_word_opt(p, "COLUMN")
+        let guarded = take_if_not_exists(p)?
+        let col = take_word(p)?
+        let tn = take_word(p)?
+        let tag = codec::tag_for_type_name(tn)
+        if tag == 0 { return Err("alter: unknown column type '" + tn + "'") }
+        return Ok(sql::Stmt::AddColumn { table, col, tag, if_not_exists: guarded })
+    }
+    if take_word_opt(p, "DROP") {
+        let _ = take_word_opt(p, "COLUMN")
+        let guarded = take_if_exists(p)?
+        let col = take_word(p)?
+        return Ok(sql::Stmt::DropColumn { table, col, if_exists: guarded })
+    }
+    Err("alter: expected ADD or DROP after ALTER TABLE " + table)
+}
+
+// A parenthesised list of one or more distinct column names.
+fn take_col_list(p: &mut Parser) -> Result<Vec<String>, String> {
+    expect_punct(p, "(")?
+    let mut cols: Vec<String> = #[]
+    loop {
+        let cn = take_word(p)?
+        if cols.any(|c| c.to_lowercase() == cn.to_lowercase()) {
+            return Err("parse: column '" + cn + "' is named twice")
+        }
+        cols.push(cn)
+        if take_punct(p, ",") { continue }
+        break
+    }
+    expect_punct(p, ")")?
+    Ok(cols)
 }
 
 // The optional IF NOT EXISTS a CREATE carries, which makes running it twice
@@ -131,7 +184,7 @@ fn parse_insert(p: &mut Parser) -> Result<sql::Stmt, String> {
         if take_punct(p, ",") { continue }
         break
     }
-    Ok(sql::Stmt::Insert { table: table, cols: cols, rows: rows })
+    Ok(sql::Stmt::Insert { table, cols, rows })
 }
 
 fn parse_select(p: &mut Parser) -> Result<sql::Stmt, String> {
@@ -177,9 +230,9 @@ fn parse_select(p: &mut Parser) -> Result<sql::Stmt, String> {
         if offset < 0 { return Err("select: OFFSET must not be negative") }
     }
     Ok(sql::Stmt::Select(sql::Query {
-        table: table, cols: cols, count_only: count_only, conds: conds
-        order_col: order_col, order_asc: order_asc, has_order: has_order
-        limit: limit, offset: offset
+        table, cols, count_only, conds
+        order_col, order_asc, has_order
+        limit, offset
     }))
 }
 
@@ -196,7 +249,7 @@ fn parse_update(p: &mut Parser) -> Result<sql::Stmt, String> {
     }
     let mut conds: Vec<sql::Cond> = #[]
     if take_word_opt(p, "WHERE") { conds = parse_conds(p)? }
-    Ok(sql::Stmt::Update { table: table, sets: sets, conds: conds })
+    Ok(sql::Stmt::Update { table, sets, conds })
 }
 
 fn parse_delete(p: &mut Parser) -> Result<sql::Stmt, String> {
@@ -204,7 +257,7 @@ fn parse_delete(p: &mut Parser) -> Result<sql::Stmt, String> {
     let table = take_word(p)?
     let mut conds: Vec<sql::Cond> = #[]
     if take_word_opt(p, "WHERE") { conds = parse_conds(p)? }
-    Ok(sql::Stmt::Delete { table: table, conds: conds })
+    Ok(sql::Stmt::Delete { table, conds })
 }
 
 fn parse_conds(p: &mut Parser) -> Result<Vec<sql::Cond>, String> {
@@ -218,7 +271,7 @@ fn parse_conds(p: &mut Parser) -> Result<Vec<sql::Cond>, String> {
             None => return Err("parse: '" + t.text + "' is not a comparison operator")
         }
         p.pos += 1
-        conds.push(sql::Cond { col: col, op: op, val: parse_value(p)? })
+        conds.push(sql::Cond { col, op, val: parse_value(p)? })
         if take_word_opt(p, "AND") { continue }
         if take_word_opt(p, "OR") { return Err("parse: OR is not supported; WHERE takes an AND of comparisons") }
         break
@@ -561,6 +614,41 @@ mod tests {
             Ok(_) => assert(false, "expected a CREATE INDEX statement")
             Err(e) => assert(false, e)
         }
+    }
+
+    #[test]
+    fn unique_and_alter_statements_parse() {
+        match super::parse("create unique index if not exists on users (org, email)") {
+            Ok(sql::Stmt::CreateUnique { table, cols, if_not_exists }) => {
+                assert_eq(table, "users")
+                assert_eq(cols, #["org", "email"])
+                assert(if_not_exists)
+            }
+            Ok(_) => assert(false, "expected a CREATE UNIQUE INDEX statement")
+            Err(e) => assert(false, e)
+        }
+        match super::parse("ALTER TABLE users ADD COLUMN IF NOT EXISTS age INT32") {
+            Ok(sql::Stmt::AddColumn { table, col, tag, if_not_exists }) => {
+                assert_eq(table + "." + col, "users.age")
+                assert_eq(tag, codec::TAG_I32)
+                assert(if_not_exists)
+            }
+            Ok(_) => assert(false, "expected an ADD COLUMN statement")
+            Err(e) => assert(false, e)
+        }
+        match super::parse("ALTER TABLE users DROP age") {
+            Ok(sql::Stmt::DropColumn { table, col, if_exists }) => {
+                assert_eq(table + "." + col, "users.age")
+                assert(!if_exists)
+            }
+            Ok(_) => assert(false, "expected a DROP COLUMN statement")
+            Err(e) => assert(false, e)
+        }
+        assert(super::parse("CREATE UNIQUE INDEX ON users (a, A)").is_err(), "a column is named once")
+        assert(super::parse("CREATE UNIQUE INDEX ON users ()").is_err())
+        assert(super::parse("ALTER TABLE users RENAME TO people").is_err())
+        assert(super::parse("ALTER TABLE users ADD COLUMN age").is_err(), "an added column names its type")
+        assert(super::parse("DROP UNIQUE INDEX ON users (a) extra").is_err())
     }
 
     #[test]

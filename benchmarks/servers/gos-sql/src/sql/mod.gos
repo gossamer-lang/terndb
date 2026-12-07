@@ -4,8 +4,12 @@ use crate::codec
 //
 //   CREATE TABLE [IF NOT EXISTS] t (col TYPE, ...)
 //   CREATE INDEX [IF NOT EXISTS] ON t (col)
+//   CREATE UNIQUE INDEX [IF NOT EXISTS] ON t (col, ...)
+//   ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] col TYPE
+//   ALTER TABLE t DROP [COLUMN] [IF EXISTS] col
 //   DROP TABLE [IF EXISTS] t
 //   DROP INDEX [IF EXISTS] ON t (col)
+//   DROP UNIQUE INDEX [IF EXISTS] ON t (col, ...)
 //   INSERT INTO t [(col, ...)] VALUES (v, ...), (...)
 //   SELECT cols | * | COUNT(*) FROM t [WHERE c OP v AND ...] [ORDER BY col [ASC|DESC]] [LIMIT n [OFFSET m]]
 //   UPDATE t SET col = v, ... [WHERE ...]
@@ -71,6 +75,11 @@ pub enum Stmt {
     CreateIndex { table: String, col: String, if_not_exists: bool }
     Drop { table: String, if_exists: bool }
     DropIndex { table: String, col: String, if_exists: bool }
+    /// A unique constraint over one or more columns.
+    CreateUnique { table: String, cols: Vec<String>, if_not_exists: bool }
+    DropUnique { table: String, cols: Vec<String>, if_exists: bool }
+    AddColumn { table: String, col: String, tag: u8, if_not_exists: bool }
+    DropColumn { table: String, col: String, if_exists: bool }
     /// The columns named before VALUES, empty when the rows are positional.
     Insert { table: String, cols: Vec<String>, rows: Vec<Vec<codec::Value>> }
     Select(Query)

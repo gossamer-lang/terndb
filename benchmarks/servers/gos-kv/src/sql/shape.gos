@@ -1,5 +1,4 @@
-use crate::codec
-use super::lexer
+use {crate::codec, super::lexer}
 
 // The shape of a statement: the same statement with every literal a plan can
 // take as an argument replaced by `?`.

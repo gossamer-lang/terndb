@@ -38,6 +38,34 @@ An index is declared in the store and rebuilt from the rows at every open, so
 nothing on disk can go stale. Declare one for a column a `WHERE` names often:
 `WHERE name = 'ada'` is a map lookup with an index and a table scan without one.
 
+### Unique columns
+
+```sql
+CREATE UNIQUE INDEX ON users (email)
+CREATE UNIQUE INDEX IF NOT EXISTS ON members (org, name)
+DROP UNIQUE INDEX ON users (email)
+```
+
+No two rows may hold the same values in the columns a unique index names: an
+`INSERT` or `UPDATE` that would make two rows match is refused whole, with an
+error that starts `unique violation`, and a unique index the rows already
+break is refused when it is declared. A row with NULL in one of the columns is
+held to nothing, as in SQL. Like an index, the declaration is what the store
+keeps, and the values are gathered from the rows at every open. The columns
+are a set: `(org, name)` and `(name, org)` are one constraint.
+
+### Changing a table's columns
+
+```sql
+ALTER TABLE users ADD COLUMN city TEXT
+ALTER TABLE users DROP COLUMN city
+```
+
+An added column goes after the others and is NULL in every row already there;
+both take `IF NOT EXISTS` / `IF EXISTS`, and `COLUMN` may be left out. A
+dropped column takes any index or unique index naming it, and a table keeps at
+least one column. Each rewrites every row of the table in one commit.
+
 ## Create, read, update, delete
 
 ```sql
@@ -203,8 +231,11 @@ one worker, one request handler - so reaching a plan costs no lock.
   bulk-loading speed and keeps the other three; it is not how a store that
   answers requests is run.
 
-The unit of atomicity is the statement. There are no multi-statement
-transactions, no savepoints, and no `BEGIN`/`COMMIT` in the grammar.
+The unit of atomicity is the statement. There are no savepoints and no
+`BEGIN`/`COMMIT` in the grammar. Through the `std::database::sql` driver, a
+transaction keeps every other connection's statements out from `begin` to its
+end, so its statements run with nothing between them; each still completes as
+it runs, and a `rollback` after a write answers an error saying so.
 
 A log that ends in a record it cannot verify is read up to its last good commit
 and opened, since a store that recovers is more use than one that refuses to.

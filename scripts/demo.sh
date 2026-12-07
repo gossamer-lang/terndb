@@ -28,4 +28,14 @@ D=$(mktemp -d)
   "SELECT name FROM users ORDER BY rowid" \
   "COMPACT" "SELECT name, age FROM users ORDER BY age DESC" 2>&1
 "${RUN[@]}" exec "$D" "SELECT name, age FROM users ORDER BY age DESC LIMIT 4" 2>&1
+# constraints and column changes, then a restart that rebuilds them
+"${RUN[@]}" exec "$D" "CREATE UNIQUE INDEX ON users (name)" \
+  "ALTER TABLE users ADD COLUMN city TEXT" \
+  "UPDATE users SET city = 'Paris' WHERE name = 'dave'" \
+  "ALTER TABLE users DROP COLUMN at" \
+  "SELECT * FROM users ORDER BY name" \
+  "DELETE FROM users WHERE name = 'fay'" "COMPACT" 2>&1
+"${RUN[@]}" exec "$D" "INSERT INTO users (name) VALUES ('dave')" 2>&1
+"${RUN[@]}" exec "$D" "INSERT INTO users (name, city) VALUES ('gus', 'Oslo')" \
+  "SELECT name, city FROM users ORDER BY rowid DESC LIMIT 2" 2>&1
 rm -rf "$D"

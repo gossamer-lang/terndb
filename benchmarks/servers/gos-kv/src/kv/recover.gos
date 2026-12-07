@@ -1,10 +1,12 @@
-use std::fs
-use std::encoding::binary
-use std::hash::crc32
-use crate::kv
-use super::batch
-use super::log
-use super::rows
+use {
+    std::fs
+    std::encoding::binary
+    std::hash::crc32
+    crate::kv
+    super::batch
+    super::log
+    super::rows
+}
 
 // Rebuilding the index at open, from a sealed generation's hint file where
 // there is one and from the data file otherwise.
@@ -256,7 +258,7 @@ pub(package) fn rebuild_from_data(st: &mut kv::Store, gen: i64, path: String) ->
         let tid, rid = rows::locate_row_bytes(st, blk.bytes, base, head.klen)
         if tid >= 0 {
             let kcrc = crc32::update_window(0, blk.bytes, base, base + head.klen)
-            staged.push(batch::Staged { key: "", entry: entry, remove: remove, tid: tid, rid: rid, kcrc: kcrc })
+            staged.push(batch::Staged { key: "", entry, remove, tid, rid, kcrc })
             continue
         }
         let key = match blk.bytes.slice(base, base + head.klen) {
@@ -269,7 +271,7 @@ pub(package) fn rebuild_from_data(st: &mut kv::Store, gen: i64, path: String) ->
             }
             Err(_) => return committed
         }
-        staged.push(batch::Staged { key: key, entry: entry, remove: remove, tid: -1, rid: -1, kcrc: 0 })
+        staged.push(batch::Staged { key, entry, remove, tid: -1, rid: -1, kcrc: 0 })
     }
 }
 
@@ -281,8 +283,8 @@ fn header_at(blk: Block, at: i64) -> Header {
     Header {
         crc: binary::get_u32_le_at(blk.bytes, h).unwrap_or(0u32)
         kind: blk.bytes[h + 4]
-        klen: klen
-        vlen: vlen
+        klen
+        vlen
         total: log::HEADER_LEN + klen + vlen
     }
 }
@@ -360,6 +362,7 @@ mod tests {
         assert_eq(st.delete("beta").unwrap_or(false), true)
         assert(st.sync().is_ok())
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(must_get(&mut again, "alpha"), #[9u8], "the newest value wins")
         assert(matches(again.get("beta"), kv::Read::Absent), "a tombstone survives the restart")
@@ -388,12 +391,14 @@ mod tests {
         assert(sealed > 1, "generation 1 is free to move the active file into")
         assert(fs::rename(kv::log::data_path(dir, active), kv::log::data_path(dir, 1)).is_ok())
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert(after.gen > sealed, "the active file is above every sealed generation")
         assert_eq(must_get(&mut after, "later"), #[2u8])
         assert(after.put("k", #[9u8]).is_ok(), "a key the sealed generation also holds")
         assert(after.sync().is_ok())
 
+        assert(after.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(must_get(&mut again, "k"), #[9u8], "the newer value outranks the sealed one")
         assert_eq(must_get(&mut again, "later"), #[2u8])
@@ -421,6 +426,7 @@ mod tests {
         assert(whole.len() > 40, "the hint describes every key")
         assert(fs::write(hint, whole.slice(0, whole.len() / 2).unwrap_or(#[])).is_ok())
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(after.len(), 20, "every key is still there")
         assert_eq(must_get(&mut after, "key/0").len(), 32)
@@ -443,6 +449,7 @@ mod tests {
         torn.extend(kv::log::record("bad", 0u8, #[7u8, 7, 7], kv::log::record_crc("bad", #[7u8, 7, 7])).slice(0, 9).unwrap_or(#[]))
         assert(fs::write(path, torn).is_ok())
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(must_get(&mut after, "good"), #[1u8, 2, 3])
         assert(matches(after.get("bad"), kv::Read::Absent))
@@ -473,12 +480,14 @@ mod tests {
             assert(st.sync().is_ok())
             // The first rebuild pays for the path being reached for the first
             // time, which belongs to neither size's cost.
+            assert(st.close().is_ok(), "the writer before a restart gives the folder up")
             let mut warm = opened(dir)
             assert_eq(warm.len(), n, "every record is in the rebuilt index")
             let mut best: i64 = 0
             let mut round: i64 = 0
             while round < 3 {
                 let start = time::now_ms()
+                assert(warm.close().is_ok(), "the writer before a restart gives the folder up")
                 let mut reopened = opened(dir)
                 let elapsed = time::now_ms() - start
                 assert_eq(reopened.len(), n, "every record is in the rebuilt index")
@@ -508,12 +517,16 @@ mod tests {
         }
         assert(st.sync().is_ok())
         assert(st.cur_off > 900_000, "the log is several windows long")
+        // The writer's end is taken down before the next one opens, which is
+        // what a restart is.
+        let end = st.cur_off
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(after.len(), n)
         assert_eq(must_get(&mut after, "key/0").len(), 300)
         assert_eq(must_get(&mut after, "key/" + (n - 1).to_string()).len(), 300)
-        assert_eq(after.cur_off, st.cur_off, "the scan ends where the log does")
+        assert_eq(after.cur_off, end, "the scan ends where the log does")
     }
 
     #[test]
@@ -526,6 +539,7 @@ mod tests {
         assert(st.put("after", #[2u8]).is_ok())
         assert(st.sync().is_ok())
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         assert_eq(after.len(), 3)
         assert_eq(must_get(&mut after, "big").len(), 700_000, "a record wider than the window still reads")

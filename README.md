@@ -39,6 +39,31 @@ db.exec_args("INSERT INTO users VALUES (?, ?, ?, ?)", #[
 let result = db.exec("SELECT name, score FROM users WHERE name = 'ada'")?
 ```
 
+## Use it through `std::database::sql`
+
+terndb registers as a driver for Gossamer's standard SQL interface, under the
+name `terndb`, with the folder as its URL:
+
+```gossamer
+use std::database::sql
+use terndb::driver
+
+driver::register()
+let mut db = sql::open(driver::NAME, "data")?
+db.execute("INSERT INTO users VALUES (?, ?, ?, ?)", [
+    sql::Value::Text("ada"), sql::Value::Text("ada@example.com")
+    sql::Value::Float(1.5), sql::Value::Bool(true)
+])?
+let id = db.last_insert_id()
+```
+
+Every connection a program opens to one folder shares the folder's engine. A
+transaction (`db.begin()`) keeps every other connection's statements out until
+it commits, so its statements run with nothing between them. Each statement
+still completes as it runs: `rollback` cannot undo one, and answers an error
+saying how many stayed written. A `DATETIME` comes back as RFC 3339 text, and a
+binary value is refused, since terndb has no binary column type.
+
 ## Use it from a terminal
 
 ```sh
@@ -52,6 +77,10 @@ terndb bench <dir> [keys] [size]         # measure read speed (use an empty fold
 ## What SQL it understands
 
 - `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`
+- `CREATE UNIQUE INDEX ON t (a, b)` and `DROP UNIQUE INDEX`: no two rows hold
+  the same values in those columns (a NULL is held to nothing)
+- `ALTER TABLE t ADD COLUMN c TYPE` (NULL in the rows already there) and
+  `ALTER TABLE t DROP COLUMN c`
 - `INSERT`, `UPDATE`, `DELETE`
 - `SELECT` with `*` or named columns, `COUNT(*)`, `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`
 - `COMPACT` to reclaim disk space
@@ -61,8 +90,9 @@ Column types are `TEXT`, `BOOL`, `INT8`, `INT16`, `INT32`, `INT64`, `FLOAT32`,
 `FLOAT64` and `DATETIME`. Common aliases such as `INT`, `FLOAT` and `VARCHAR`
 also work.
 
-Not supported: joins, `OR`, subqueries, or transactions spanning more than one
-statement.
+Not supported: joins, `OR`, subqueries, or undoing a statement once it has run:
+a transaction through the driver keeps other connections out, but its
+statements complete as they run.
 
 ## Guarantees
 
@@ -86,5 +116,5 @@ compacted automatically.
 
 - [docs/sql.md](docs/sql.md) - the SQL guide, from a program and from the terminal
 - [docs/kv.md](docs/kv.md) - reading a row directly by its id, without SQL
-- [examples/](examples) - three runnable programs
+- [examples/](examples) - four runnable programs
 - [benchmarks/](benchmarks) - performance measurements

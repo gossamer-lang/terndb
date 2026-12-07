@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- Requires Gossamer 0.90.0.
+- terndb is a `std::database::sql` driver: `driver::register()`, then `sql::open("terndb", folder)`. Connections to one folder share its engine, a transaction keeps other connections out until it ends, `last_insert_id()` answers the rowid an `INSERT` gave its last row, and a `rollback` after a write answers an error saying the statements stay written.
+- `CREATE UNIQUE INDEX [IF NOT EXISTS] ON t (a, ...)` and `DROP UNIQUE INDEX [IF EXISTS] ON t (a, ...)`: an `INSERT` or `UPDATE` that would give two rows the same values in those columns is refused with an error starting `unique violation`, and declaring a constraint the rows already break is refused. A row with NULL in one of the columns is held to nothing.
+- `ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] c TYPE` adds a column, NULL in the rows already there; `ALTER TABLE t DROP [COLUMN] [IF EXISTS] c` drops one with any index or unique constraint naming it. Each rewrites the table in one commit.
+- `QueryResult::last_rowid` is the rowid an `INSERT` gave its last row.
+- `Engine::close()` and `kv::Store::close()` make every completed write durable and give the folder up, so another writer may open it while the closed engine's binding is still in scope; the driver closes a folder's engine when its last connection closes.
+- A prepared statement, and the plan cache's statements and keyed reads, follow a table dropped and created again, where they read the old table's columns.
+- A table's rowids are never given out twice: deleting the highest row, compacting, and reopening no longer hands its rowid to the next `INSERT`.
+- A store holding a table named `schema`, `index`, `unique`, or `seq` opens, where reopening it failed reading the table's rows as catalogue entries.
+
 ## 0.3.3
 
 - Requires Gossamer 0.84.0.

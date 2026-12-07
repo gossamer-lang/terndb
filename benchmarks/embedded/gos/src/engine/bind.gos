@@ -1,5 +1,4 @@
-use crate::codec
-use crate::sql
+use {crate::codec, crate::sql}
 
 // A statement's `?` placeholders filled from the values a caller bound.
 //
@@ -28,15 +27,15 @@ pub(package) fn stmt(s: sql::Stmt, args: Vec<codec::Value>) -> Result<sql::Stmt,
                 for v in row { vals.push(filled(v, args)) }
                 bound.push(vals)
             }
-            Ok(sql::Stmt::Insert { table: table, cols: cols, rows: bound })
+            Ok(sql::Stmt::Insert { table, cols, rows: bound })
         }
         sql::Stmt::Update { table, sets, conds } => {
             let mut bound: Vec<(String, codec::Value)> = #[]
             for (col, v) in sets { bound.push((col, filled(v, args))) }
-            Ok(sql::Stmt::Update { table: table, sets: bound, conds: filled_conds(conds, args) })
+            Ok(sql::Stmt::Update { table, sets: bound, conds: filled_conds(conds, args) })
         }
         sql::Stmt::Delete { table, conds } => {
-            Ok(sql::Stmt::Delete { table: table, conds: filled_conds(conds, args) })
+            Ok(sql::Stmt::Delete { table, conds: filled_conds(conds, args) })
         }
         sql::Stmt::Select(q) => {
             let mut bound = q

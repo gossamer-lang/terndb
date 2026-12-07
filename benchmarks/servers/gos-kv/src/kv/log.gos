@@ -1,5 +1,4 @@
-use std::fs
-use std::hash::crc32
+use {std::fs, std::hash::crc32}
 
 // The log's own vocabulary: how a record is framed, where a generation's files
 // live, and how a record's place is packed into the two words the row index

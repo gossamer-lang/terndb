@@ -1,7 +1,4 @@
-use std::{fs, time}
-use crate::engine
-use crate::kv
-use crate::sql
+use {std::{fs, time}, crate::engine, crate::kv, crate::sql}
 
 // The read benchmark PLAN.md's headline claim rests on: a get is one index
 // lookup plus one pread, so it should land within a small factor of reading the
@@ -199,7 +196,7 @@ pub fn time_stmt(eng: &mut engine::Engine, label: String, src: String, reps: i64
         let _ = eng.exec(src)?
         i += 1
     }
-    Ok(Timing { label: label, ops: reps, total_ns: time::monotonic_nanos() - start })
+    Ok(Timing { label, ops: reps, total_ns: time::monotonic_nanos() - start })
 }
 
 /// Times parsing one statement, which is where a long VALUES list is felt.
@@ -210,7 +207,7 @@ pub fn time_parse(label: String, src: String, reps: i64) -> Result<Timing, Strin
         let _ = sql::parser::parse(src)?
         i += 1
     }
-    Ok(Timing { label: label, ops: reps, total_ns: time::monotonic_nanos() - start })
+    Ok(Timing { label, ops: reps, total_ns: time::monotonic_nanos() - start })
 }
 
 /// Runs the statement benchmarks and returns the report lines.
@@ -242,7 +239,7 @@ fn time_each(eng: &mut engine::Engine, label: String, reps: i64, stmt: Fn(i64) -
     for i in 0..reps { srcs.push(stmt(i)) }
     let start = time::monotonic_nanos()
     for src in srcs { let _ = eng.exec(src)? }
-    Ok(Timing { label: label, ops: reps, total_ns: time::monotonic_nanos() - start })
+    Ok(Timing { label, ops: reps, total_ns: time::monotonic_nanos() - start })
 }
 
 // One INSERT carrying `n` rows, numbered from `from`.
@@ -264,7 +261,7 @@ fn time_open(dir: String, label: String, reps: i64) -> Result<Timing, String> {
         let eng = engine::open(dir, read_only: true)?
         if eng.table_names().len() == 0 { return Err("bench: reopened an empty store") }
     }
-    Ok(Timing { label: label, ops: reps, total_ns: time::monotonic_nanos() - start })
+    Ok(Timing { label, ops: reps, total_ns: time::monotonic_nanos() - start })
 }
 
 /// Runs the write, walk, ordering, merge and open benchmarks over a table of
@@ -275,8 +272,8 @@ pub fn store_report(dir: String, rows: i64) -> Result<Vec<String>, String> {
     let reps: i64 = 50
     // The inserts add a tenth of the table between them, so the statements
     // timed after them walk a table of the size that was asked for.
-    let wide = if rows >= 5_000 { 500 } else { max(rows / 50, 1) }
-    let batches = max(rows / (40 * wide), 1)
+    let wide = if rows >= 5_000 { 500 } else { (rows / 50).max(1) }
+    let batches = (rows / (40 * wide)).max(1)
     eng.set_durable(false)
     out.push(render(time_each(&mut eng, "INSERT 1 row (no fsync)", reps, |i| wide_insert(rows + i, 1))?))
     out.push(render(time_each(&mut eng, "INSERT " + wide.to_string() + " rows (no fsync)", batches, |i| wide_insert(rows * 2 + i * wide, wide))?))

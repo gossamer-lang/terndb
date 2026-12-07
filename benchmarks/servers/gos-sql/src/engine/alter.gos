@@ -1,0 +1,205 @@
+use {crate::engine, crate::codec, crate::kv, super::scan}
+
+// ALTER TABLE: a column added to or dropped from a table that already holds
+// rows.
+//
+// A row is its columns encoded back to back in schema order, so changing the
+// columns rewrites every row. The rows and the new schema land in one batch:
+// a crash leaves the table as it was or as it is meant to be, never a schema
+// that disagrees with its rows.
+
+/// Adds `col` to the end of `table`'s columns, NULL in every row already there.
+pub(package) fn add_column(eng: &mut engine::Engine, table: String, col: String, tag: u8, if_not_exists: bool) -> Result<engine::QueryResult, String> {
+    engine::read_only_refuses(eng)?
+    let mut def = engine::get_def(eng, table)?
+    if schema::col_index(&mut def, col).is_ok() {
+        if if_not_exists { return Ok(engine::empty_result()) }
+        return Err("alter: " + table + " already has a column '" + col + "'")
+    }
+    let mut grown = def
+    grown.cols.push(col)
+    grown.tags.push(tag)
+    let rows = every_row(eng, &mut def)?
+    let tid = kv::rows::table_id(&mut eng.store, table)
+    kv::batch::begin(&mut eng.store)?
+    for row in rows {
+        let mut vals = row.vals
+        vals.push(codec::Value::nil())
+        if let Err(e) = kv::rows::write(&mut eng.store, tid, row.rowid, schema::encode_row(vals)) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
+    if let Err(e) = eng.store.put(engine::schema_key(table), schema::encode(grown)) {
+        return Err(kv::batch::undo(&mut eng.store, e))
+    }
+    kv::batch::commit(&mut eng.store)?
+    eng.tables.insert(table, grown)
+    eng.schema_gen += 1
+    Ok(engine::empty_result())
+}
+
+/// Drops `col` from `table`, with any index or unique constraint that names it.
+pub(package) fn drop_column(eng: &mut engine::Engine, table: String, col: String, if_exists: bool) -> Result<engine::QueryResult, String> {
+    engine::read_only_refuses(eng)?
+    let mut def = engine::get_def(eng, table)?
+    let ci = match schema::col_index(&mut def, col) {
+        Ok(i) => i
+        Err(e) => {
+            if if_exists { return Ok(engine::empty_result()) }
+            return Err("alter: " + e)
+        }
+    }
+    let name = def.cols[ci]
+    if def.cols.len() == 1 {
+        return Err("alter: " + name + " is the only column of " + table + "; drop the table instead")
+    }
+    let mut shrunk = def
+    let _ = shrunk.cols.remove(ci)
+    let _ = shrunk.tags.remove(ci)
+    let indexed = index::of(eng, table, name) >= 0
+    let constraints = unique::naming(eng, table, name)
+    let rows = every_row(eng, &mut def)?
+    let tid = kv::rows::table_id(&mut eng.store, table)
+    kv::batch::begin(&mut eng.store)?
+    for row in rows {
+        let mut vals = row.vals
+        let _ = vals.remove(ci)
+        if let Err(e) = kv::rows::write(&mut eng.store, tid, row.rowid, schema::encode_row(vals)) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
+    if indexed {
+        if let Err(e) = eng.store.delete(index::declaration_key(table, name)) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
+    for cols in constraints {
+        if let Err(e) = eng.store.delete(unique::declaration_key(table, cols)) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
+    if let Err(e) = eng.store.put(engine::schema_key(table), schema::encode(shrunk)) {
+        return Err(kv::batch::undo(&mut eng.store, e))
+    }
+    kv::batch::commit(&mut eng.store)?
+    if indexed { index::detach(eng, table, name) }
+    for cols in constraints { unique::detach(eng, table, cols) }
+    // The columns after the dropped one each move one place to the left, and
+    // the index and constraints over them follow.
+    for ix in 0..eng.indexes.len() {
+        if eng.indexes[ix].table == table && eng.indexes[ix].ci > ci { eng.indexes[ix].ci -= 1 }
+    }
+    for ux in 0..eng.uniques.len() {
+        if eng.uniques[ux].table == table {
+            eng.uniques[ux].cis = eng.uniques[ux].cis.map(|c| if c > ci { c - 1 } else { c })
+        }
+    }
+    eng.tables.insert(table, shrunk)
+    eng.schema_gen += 1
+    Ok(engine::empty_result())
+}
+
+// Every row of the table, whole, in rowid order.
+fn every_row(eng: &mut engine::Engine, def: &mut engine::TableDef) -> Result<Vec<engine::Row>, String> {
+    let all = filter::compile(def, #[])?
+    Ok(scan::table(eng, def, all, scan::Want::Values, -1, false, scan::no_top())?.rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs
+    use crate::engine
+
+    fn fresh(name: String) -> String {
+        let dir = "/tmp/terndb_engine_test/" + name
+        let _ = fs::remove_dir_all(dir)
+        let _ = fs::create_dir_all(dir)
+        dir
+    }
+
+    fn opened(dir: String) -> engine::Engine {
+        engine::open(dir, false).unwrap_or_else(|e| panic("open " + dir + ": " + e))
+    }
+
+    fn run(eng: &mut engine::Engine, src: String) -> i64 {
+        match eng.exec(src) {
+            Ok(res) => res.count
+            Err(e) => panic(src + " -> " + e)
+        }
+    }
+
+    fn lines(eng: &mut engine::Engine, src: String) -> Vec<String> {
+        match eng.exec(src) {
+            Ok(mut res) => res.render()
+            Err(e) => panic(src + " -> " + e)
+        }
+    }
+
+    #[test]
+    fn an_added_column_is_null_in_the_rows_already_there() {
+        let dir = fresh("alter_add")
+        let mut eng = opened(dir)
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32, b TEXT)"), 0)
+        assert_eq(run(&mut eng, "CREATE INDEX ON t (b)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES (1, 'x'), (2, 'y')"), 2)
+        assert_eq(run(&mut eng, "ALTER TABLE t ADD COLUMN c BOOL"), 0)
+        assert_eq(lines(&mut eng, "SELECT * FROM t ORDER BY a"), #["1|x|NULL", "2|y|NULL"])
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES (3, 'z', true)"), 1)
+        assert_eq(lines(&mut eng, "SELECT a FROM t WHERE b = 'y'"), #["2"], "the index still answers")
+        assert(eng.exec("ALTER TABLE t ADD c TEXT").is_err(), "a column is added once")
+        assert_eq(run(&mut eng, "ALTER TABLE t ADD IF NOT EXISTS c TEXT"), 0)
+        assert(eng.sync().is_ok())
+
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        assert_eq(lines(&mut again, "SELECT a, c FROM t ORDER BY a"), #["1|NULL", "2|NULL", "3|true"])
+    }
+
+    #[test]
+    fn a_dropped_column_takes_its_index_and_constraints_with_it() {
+        let dir = fresh("alter_drop")
+        let mut eng = opened(dir)
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32, b TEXT, c TEXT)"), 0)
+        assert_eq(run(&mut eng, "CREATE INDEX ON t (b)"), 0)
+        assert_eq(run(&mut eng, "CREATE INDEX ON t (c)"), 0)
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX ON t (b, c)"), 0)
+        assert_eq(run(&mut eng, "CREATE UNIQUE INDEX ON t (c)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES (1, 'x', 'p'), (2, 'y', 'q')"), 2)
+        assert_eq(run(&mut eng, "ALTER TABLE t DROP COLUMN b"), 0)
+        assert_eq(lines(&mut eng, "SELECT * FROM t ORDER BY a"), #["1|p", "2|q"])
+        assert_eq(lines(&mut eng, "SELECT a FROM t WHERE c = 'q'"), #["2"], "the index on a later column moved with it")
+        assert(eng.exec("INSERT INTO t VALUES (3, 'p')").is_err(), "the constraint on a later column still holds")
+        assert(eng.exec("ALTER TABLE t DROP b").is_err(), "a column is dropped once")
+        assert_eq(run(&mut eng, "ALTER TABLE t DROP COLUMN IF EXISTS b"), 0)
+        assert(eng.sync().is_ok())
+
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        assert_eq(lines(&mut again, "SELECT * FROM t ORDER BY a"), #["1|p", "2|q"])
+        assert(again.exec("INSERT INTO t VALUES (3, 'q')").is_err())
+        assert_eq(run(&mut again, "INSERT INTO t VALUES (3, 'r')"), 1)
+        assert_eq(lines(&mut again, "SELECT a FROM t WHERE c = 'r'"), #["3"])
+    }
+
+    #[test]
+    fn the_only_column_of_a_table_is_not_dropped() {
+        let mut eng = opened(fresh("alter_only"))
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32)"), 0)
+        assert(eng.exec("ALTER TABLE t DROP COLUMN a").is_err())
+        assert(eng.exec("ALTER TABLE nope ADD COLUMN a INT32").is_err())
+        assert(eng.exec("ALTER TABLE t ADD COLUMN b NOTATYPE").is_err())
+    }
+
+    #[test]
+    fn a_prepared_read_follows_a_column_change() {
+        let mut eng = opened(fresh("alter_prepared"))
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32, b TEXT)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES (1, 'x')"), 1)
+        let mut all = engine::plan::prepare(&mut eng, "SELECT * FROM t").unwrap_or_else(|e| panic(e))
+        assert_eq(run(&mut eng, "ALTER TABLE t DROP COLUMN a"), 0)
+        match all.run(&mut eng, #[]) {
+            Ok(mut res) => assert_eq(res.render(), #["x"])
+            Err(e) => panic(e)
+        }
+    }
+}

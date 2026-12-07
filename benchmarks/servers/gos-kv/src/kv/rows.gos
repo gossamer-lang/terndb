@@ -1,8 +1,4 @@
-use std::fs
-use std::hash::crc32
-use crate::kv
-use super::log
-use super::compact
+use {std::fs, std::hash::crc32, crate::kv, super::log, super::compact}
 
 // What the store holds in memory: a dense slot per row for the tables whose
 // keys are `<table>/r/<rowid>`, and a hash entry for every other key.
@@ -64,7 +60,7 @@ pub fn open_table(st: &mut kv::Store, name: String) -> i64 {
     let found = table_id(st, name)
     if found >= 0 { return found }
     let prefix = name + "/r/"
-    st.tables.push(RowIndex { name: name, prefix: prefix, slots: #[], live: 0, top: 0 })
+    st.tables.push(RowIndex { name, prefix, slots: #[], live: 0, top: 0 })
     st.tables.len() - 1
 }
 
@@ -393,7 +389,7 @@ pub struct Cursor {
 /// A cursor over table `tid`, walking row ids upward when `step` is 1 and
 /// downward when it is -1.
 pub fn cursor(tid: i64, step: i64) -> Cursor {
-    Cursor { tid: tid, step: step, gens: #[], offs: #[], blocks: #[], ahead: #[], last_start: #[], last_end: #[] }
+    Cursor { tid, step, gens: #[], offs: #[], blocks: #[], ahead: #[], last_start: #[], last_end: #[] }
 }
 
 // The window index a cursor keeps for `gen`, adding an empty one on first use.
@@ -456,15 +452,15 @@ pub fn locate(st: &mut kv::Store, cur: &mut Cursor, rid: i64) -> Place {
 fn refill(st: &mut kv::Store, cur: &mut Cursor, w: i64, gen: i64, rec: i64, at: i64, vlen: i64) -> Option<String> {
     let follows = if cur.step > 0 { rec == cur.last_end[w] } else { at + vlen == cur.last_start[w] }
     if follows {
-        let grown = max(2 * cur.ahead[w], 2 * (at + vlen - rec))
-        cur.ahead[w] = min(grown, log::SCAN_BLOCK)
+        let grown = (2 * cur.ahead[w]).max(2 * (at + vlen - rec))
+        cur.ahead[w] = grown.min(log::SCAN_BLOCK)
     } else {
         cur.ahead[w] = 0
     }
-    let len = max(at + vlen - rec, cur.ahead[w])
+    let len = (at + vlen - rec).max(cur.ahead[w])
     // A walk up the row ids reads on from this record; a walk down them reads
     // the block that ends with it.
-    let from = if cur.step > 0 { rec } else { max(at + vlen - len, 0) }
+    let from = if cur.step > 0 { rec } else { (at + vlen - len).max(0) }
     let f = if gen == st.gen && st.data.is_some() {
         st.data
     } else {
@@ -475,7 +471,7 @@ fn refill(st: &mut kv::Store, cur: &mut Cursor, w: i64, gen: i64, rec: i64, at: 
             match file.read_at(len, from) {
                 Ok(bytes) => {
                     if from + bytes.len() < at + vlen {
-                        return Some(max(from + bytes.len() - at, 0).to_string() + " of " + vlen.to_string() + " bytes readable")
+                        return Some((from + bytes.len() - at).max(0).to_string() + " of " + vlen.to_string() + " bytes readable")
                     }
                     cur.blocks[w] = bytes
                     cur.offs[w] = from
@@ -787,6 +783,7 @@ mod tests {
         let sealed = kv::log::data_generations(dir).unwrap_or(#[])[0]
         assert(flip_byte(kv::log::data_path(dir, sealed), "zzzzzzzz"), "the value is in the sealed file")
 
+        assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
         let rt = super::table_id(&mut after, "t")
         match kv::rows::read(&mut after, rt, 1) {

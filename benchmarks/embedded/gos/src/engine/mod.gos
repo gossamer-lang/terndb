@@ -1,6 +1,4 @@
-use crate::sql
-use crate::codec
-use crate::kv
+use {crate::sql, crate::codec, crate::kv}
 
 // terndb engine: the SQL statement layer over the KV store.
 //
@@ -38,6 +36,8 @@ pub struct QueryResult {
     pub rows: Vec<Row>
     /// Rows written, updated or deleted, or matched by a `COUNT(*)`.
     pub count: i64
+    /// The rowid an INSERT gave its last row, `None` for any other statement.
+    pub last_rowid: Option<i64> = None
 }
 
 impl QueryResult {
@@ -56,16 +56,37 @@ pub struct Engine {
     pub next_rowid: Map<String, i64>
     /// Indexed columns, in the order they were declared.
     pub indexes: Vec<index::ColIndex>
+    /// Unique constraints, in the order they were declared.
+    pub uniques: Vec<unique::Unique> = #[]
+    /// Counts the statements that changed the catalogue: a table, a column, an
+    /// index, or a unique constraint. A plan made under an older count re-plans.
+    pub schema_gen: i64 = 0
 }
 
 pub(package) fn row_prefix(table: String) -> String { table + "/r/" }
 
 pub(package) fn schema_key(table: String) -> String { "schema/" + table }
 
+/// The key holding the highest rowid `table` has given out, written when a
+/// delete removes that row, so a merge that drops the row's records cannot
+/// lower the next rowid the table gives out.
+pub(package) fn seq_key(table: String) -> String { "seq/" + table }
+
+// Whether `key`, found under the catalogue prefix `prefix`, is a row of a
+// table named like the prefix rather than a catalogue entry. A row key is
+// `<table>/r/<digits>`, and no table, column or catalogue name is all digits,
+// since an identifier starts with a letter or `_`.
+pub(package) fn row_shaped(key: String, prefix: String) -> bool {
+    let rest = key.substring(prefix.byte_len(), key.byte_len())
+    if !rest.starts_with("r/") || rest.byte_len() == 2 { return false }
+    rest.substring(2, rest.byte_len()).bytes().all(|b| b >= 48 && b <= 57)
+}
+
 /// Opens the database in `dir` and loads its table catalogue.
 pub fn open(dir: String, read_only: bool = false) -> Result<Engine, String> {
-    let mut eng = Engine { store: kv::open(dir, read_only)?, tables: Map::new(), next_rowid: Map::new(), indexes: #[] }
+    let mut eng = Engine { store: kv::open(dir, read_only)?, tables: {}, next_rowid: {}, indexes: #[] }
     for pair in kv::scan::pairs(&mut eng.store, "schema/")? {
+        if row_shaped(pair.key, "schema/") { continue }
         match schema::decode(pair.val) {
             Ok(def) => {
                 // The row index is opened for every table the catalogue names,
@@ -80,12 +101,37 @@ pub fn open(dir: String, read_only: bool = false) -> Result<Engine, String> {
     // An index is declared in the store and built from the rows: what is
     // written down is that the column is indexed, and the index itself is
     // whatever the table currently holds.
+    for pair in kv::scan::pairs(&mut eng.store, "seq/")? {
+        if row_shaped(pair.key, "seq/") { continue }
+        let table = pair.key.substring(4, pair.key.byte_len())
+        if !eng.tables.contains(table) { return Err("open: " + pair.key + " names no table") }
+        let top = match codec::decode(pair.val, 0) {
+            Ok(v) => v.i
+            Err(e) => return Err("open: " + pair.key + ": " + e)
+        }
+        if top + 1 > eng.next_rowid.get(table).unwrap_or(1) { eng.next_rowid.insert(table, top + 1) }
+    }
     for pair in kv::scan::pairs(&mut eng.store, "index/")? {
+        if row_shaped(pair.key, "index/") { continue }
         let table, col = index::split_key(pair.key)
         if table == "" { return Err("open: " + pair.key + " is not an index declaration") }
         let mut def = get_def(&mut eng, table)?
         let ci = schema::col_index(&mut def, col)?
         index::attach(&mut eng, table, def.cols[ci], ci)?
+    }
+    for pair in kv::scan::pairs(&mut eng.store, "unique/")? {
+        if row_shaped(pair.key, "unique/") { continue }
+        let table, names = unique::split_key(pair.key)
+        if table == "" { return Err("open: " + pair.key + " is not a unique declaration") }
+        let mut def = get_def(&mut eng, table)?
+        let mut cols: Vec<String> = #[]
+        let mut cis: Vec<i64> = #[]
+        for n in names {
+            let ci = schema::col_index(&mut def, n)?
+            cols.push(def.cols[ci])
+            cis.push(ci)
+        }
+        unique::attach(&mut eng, table, cols, cis).map_err(|e| "open: " + e)?
     }
     Ok(eng)
 }
@@ -112,6 +158,10 @@ impl Engine {
             sql::Stmt::CreateIndex { table, col, if_not_exists } => return stmt::create_index(self, table, col, if_not_exists)
             sql::Stmt::Drop { table, if_exists } => return stmt::drop_table(self, table, if_exists)
             sql::Stmt::DropIndex { table, col, if_exists } => return stmt::drop_index(self, table, col, if_exists)
+            sql::Stmt::CreateUnique { table, cols, if_not_exists } => return stmt::create_unique(self, table, cols, if_not_exists)
+            sql::Stmt::DropUnique { table, cols, if_exists } => return stmt::drop_unique(self, table, cols, if_exists)
+            sql::Stmt::AddColumn { table, col, tag, if_not_exists } => return alter::add_column(self, table, col, tag, if_not_exists)
+            sql::Stmt::DropColumn { table, col, if_exists } => return alter::drop_column(self, table, col, if_exists)
             sql::Stmt::Insert { table, cols, rows } => return stmt::insert(self, table, cols, rows)
             sql::Stmt::Select(q) => return stmt::select(self, q)
             sql::Stmt::Update { table, sets, conds } => return stmt::update(self, table, sets, conds)
@@ -140,6 +190,10 @@ impl Engine {
 
     /// Makes every completed write durable.
     pub fn sync(&mut self) -> Result<(), String> { self.store.sync() }
+
+    /// Makes every completed write durable and gives up the directory, so another
+    /// writer may open it. A closed engine refuses writes.
+    pub fn close(&mut self) -> Result<(), String> { self.store.close() }
 
     /// Sets whether a statement is flushed to the platter before it reports success.
     ///
@@ -298,6 +352,7 @@ mod tests {
         assert_eq(run(&mut eng, "DELETE FROM users WHERE name = 'alice'"), 1)
         assert(eng.sync().is_ok())
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.table_names(), #["users"], "the schema is read back from the store")
         assert_eq(run(&mut again, "SELECT * FROM users"), 2)
@@ -321,6 +376,7 @@ mod tests {
         assert_eq(run(&mut eng, "SELECT * FROM b"), 1, "emptying one table leaves the other alone")
         assert_eq(eng.table_names(), #["a", "b"])
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.table_names(), #["a", "b"])
         assert_eq(run(&mut again, "SELECT * FROM b"), 1)
@@ -342,6 +398,7 @@ mod tests {
         assert_eq(rows(&mut eng, "SELECT v FROM other"), #[#["keep"]])
         assert_eq(run(&mut eng, "INSERT INTO users VALUES ('erin', 60, true, '2024-03-03T00:00:00Z', 5.5)"), 1)
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.table_names(), #["other", "users"])
         assert_eq(run(&mut again, "SELECT * FROM users"), 3)
@@ -395,6 +452,7 @@ mod tests {
         assert_eq(run(&mut eng, "COMPACT"), 0)
         assert(eng.sync().is_ok())
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(rows(&mut again, "SELECT COUNT(*) FROM t"), #[#["150"]])
         assert_eq(rows(&mut again, "SELECT name FROM t WHERE id = 100"), #[#["updated"]])
@@ -434,6 +492,7 @@ mod tests {
         assert(eng.sync().is_ok())
 
         // Nothing on disk names the table, so a reopen does not bring it back.
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(again.table_names(), #["keep"])
         assert_eq(rows(&mut again, "SELECT v FROM keep"), #[#["here"]])
@@ -466,6 +525,7 @@ mod tests {
         assert_eq(rows(&mut eng, "SELECT v FROM t WHERE a = 1 ORDER BY v"), indexed)
         assert(eng.sync().is_ok())
 
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
         let mut again = opened(dir)
         assert_eq(rows(&mut again, "SELECT v FROM t WHERE a = 1 ORDER BY v"), indexed)
         // The declaration is gone from the store, so the column may be indexed again.
@@ -499,6 +559,69 @@ mod tests {
         assert_eq(rows(&mut eng, "SELECT a FROM t LIMIT 2 OFFSET 2"), #[#["3"], #["4"]])
         // A rowid the statement names is one read, which no offset can reach past.
         assert_eq(rows(&mut eng, "SELECT a FROM t WHERE rowid = 2 OFFSET 1"), #[])
+    }
+
+    #[test]
+    fn an_insert_reports_the_rowid_of_its_last_row() {
+        let mut eng = opened(fresh("last_rowid"))
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32)"), 0)
+        match eng.exec("INSERT INTO t VALUES (1)") {
+            Ok(res) => assert_eq(res.last_rowid, Some(1))
+            Err(e) => panic(e)
+        }
+        match eng.exec("INSERT INTO t VALUES (2), (3)") {
+            Ok(res) => assert_eq(res.last_rowid, Some(3))
+            Err(e) => panic(e)
+        }
+        match eng.exec("SELECT * FROM t") {
+            Ok(res) => assert_eq(res.last_rowid, None)
+            Err(e) => panic(e)
+        }
+        match eng.exec("UPDATE t SET a = 9") {
+            Ok(res) => assert_eq(res.last_rowid, None)
+            Err(e) => panic(e)
+        }
+    }
+
+    #[test]
+    fn a_deleted_rowid_is_not_given_out_again_after_a_restart() {
+        let dir = fresh("rowid_reuse")
+        let mut eng = opened(dir)
+        assert_eq(run(&mut eng, "CREATE TABLE t (a INT32)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO t VALUES (1), (2), (3)"), 3)
+        assert_eq(run(&mut eng, "DELETE FROM t WHERE rowid = 3"), 1)
+        // A merge drops the deleted row's records, and with them the only
+        // trace of the highest id the table gave out.
+        assert_eq(run(&mut eng, "COMPACT"), 0)
+        assert(eng.sync().is_ok())
+        let before = eng.table_names()
+
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        assert_eq(again.table_names(), before)
+        match again.exec("INSERT INTO t VALUES (4)") {
+            Ok(res) => assert_eq(res.last_rowid, Some(4), "row 3 was given out once already")
+            Err(e) => panic(e)
+        }
+    }
+
+    #[test]
+    fn a_table_may_share_its_name_with_a_catalogue_prefix() {
+        let dir = fresh("reserved_names")
+        let mut eng = opened(dir)
+        for name in #["schema", "index", "unique", "seq"] {
+            assert_eq(run(&mut eng, "CREATE TABLE " + name + " (a INT32)"), 0)
+            assert_eq(run(&mut eng, "INSERT INTO " + name + " VALUES (1), (2)"), 2)
+        }
+        assert(eng.sync().is_ok())
+        let before = eng.table_names()
+
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        assert_eq(again.table_names(), before)
+        for name in before {
+            assert_eq(rows(&mut again, "SELECT COUNT(*) FROM " + name), #[#["2"]], name)
+        }
     }
 
     #[test]

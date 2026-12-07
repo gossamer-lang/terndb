@@ -1,6 +1,4 @@
-use std::{env, fs, process}
-use terndb::codec::Value
-use terndb::engine
+use {std::{env, fs, process}, terndb::codec::Value, terndb::engine}
 
 // Reading with SQL, four ways: a statement parsed each time, the same statement
 // with its values bound, a statement parsed and planned once, and a cache that

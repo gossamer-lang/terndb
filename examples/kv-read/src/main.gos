@@ -1,7 +1,4 @@
-use std::{env, fs, process}
-use terndb::{codec, kv}
-use terndb::codec::Value
-use terndb::engine
+use {std::{env, fs, process}, terndb::{codec, kv}, terndb::codec::Value, terndb::engine}
 
 // Fetching a row by its identity, with no statement layer above it.
 //
