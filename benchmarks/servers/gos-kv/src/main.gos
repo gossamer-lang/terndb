@@ -56,7 +56,7 @@ fn answer(users: &mut Users, id: i64) -> http::Response {
     // positional read, and no copy of the value out of the buffer first. The
     // buffer is handed to the renderer straight off the store, because binding
     // it to a local here would copy the whole file per request.
-    let start, end = kv::rows::span(&mut users.store, users.tid, id)
+    let start, end = kv::rows::span(users.store, users.tid, id)
     if end > start {
         let body = codec::json::render_window(
             users.store.resident_bytes, start, end, users.keys, id)
@@ -65,7 +65,7 @@ fn answer(users: &mut Users, id: i64) -> http::Response {
         }
         return http::Response::json(200, body)
     }
-    let bytes = match kv::rows::read(&mut users.store, users.tid, id) {
+    let bytes = match kv::rows::read(users.store, users.tid, id) {
         kv::Read::Value(v) => v
         kv::Read::Absent => return not_found()
         kv::Read::Fault(e) => return unreadable(e)

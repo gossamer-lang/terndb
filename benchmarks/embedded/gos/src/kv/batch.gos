@@ -19,9 +19,30 @@ pub(package) struct Staged {
     pub(package) kcrc: u32
 }
 
+/// What the index held for one key before a transaction changed it.
+pub(package) struct Prior {
+    pub(package) key: String
+    /// The row the key addresses, or -1, and the three words its dense slot
+    /// held.
+    pub(package) tid: i64
+    pub(package) rid: i64
+    pub(package) words: (i64, i64, i64)
+    /// What the hash index held for the key.
+    pub(package) entry: Option<kv::Entry>
+}
+
 /// Opens a batch: nothing written inside it is visible until it commits.
+/// Inside a transaction it opens the next statement's part of the
+/// transaction's batch.
 pub fn begin(st: &mut kv::Store) -> Result<(), String> {
     if st.read_only { return Err("store is read-only") }
+    if st.tx {
+        if st.stmt_open { return Err("a batch is already open") }
+        st.stmt_open = true
+        st.stmt_start = st.cur_off
+        st.staged.clear()
+        return Ok(())
+    }
     if st.in_batch { return Err("a batch is already open") }
     st.in_batch = true
     st.batch_start = st.cur_off
@@ -33,7 +54,22 @@ pub fn begin(st: &mut kv::Store) -> Result<(), String> {
 }
 
 /// Commits the open batch, making it durable and visible in that order.
+/// Inside a transaction it ends the statement's part, which the statements
+/// after it then see, and which becomes durable with the transaction.
 pub fn commit(st: &mut kv::Store) -> Result<(), String> {
+    if st.tx {
+        if !st.stmt_open { return Err("no batch is open") }
+        // The index will name these records, so they are in the file before
+        // it does; the flush to the platter waits for the transaction.
+        if let Err(e) = kv::flush_pending(st) { return Err(undo(st, e)) }
+        for change in st.staged {
+            keep_prior(st, change)
+            settle(st, change)
+        }
+        st.staged.clear()
+        st.stmt_open = false
+        return Ok(())
+    }
     if !st.in_batch { return Err("no batch is open") }
     // The commit record is what a rebuild looks for, so it is written before
     // the flush and the index is only touched once both have succeeded. A
@@ -46,15 +82,7 @@ pub fn commit(st: &mut kv::Store) -> Result<(), String> {
     if st.durable {
         if let Err(e) = st.sync() { return Err(undo(st, e)) }
     }
-    for change in st.staged {
-        if change.remove {
-            rows::forget(st, change.key)
-        } else if change.tid >= 0 {
-            rows::remember_row(st, change.tid, change.rid, change.kcrc, change.entry)
-        } else {
-            rows::remember(st, change.key, change.entry)
-        }
-    }
+    for change in st.staged { settle(st, change) }
     st.staged.clear()
     st.in_batch = false
     // The merge happens here rather than inside the batch, so it only ever sees
@@ -72,28 +100,155 @@ pub fn commit(st: &mut kv::Store) -> Result<(), String> {
     Ok(())
 }
 
-/// Discards the open batch, rewinding the log over whatever it wrote.
+// Makes one staged change what the index holds.
+fn settle(st: &mut kv::Store, change: Staged) {
+    if change.remove {
+        rows::forget(st, change.key)
+    } else if change.tid >= 0 {
+        rows::remember_row(st, change.tid, change.rid, change.kcrc, change.entry)
+    } else {
+        rows::remember(st, change.key, change.entry)
+    }
+}
+
+/// Discards the open batch, rewinding the log over whatever it wrote. Inside
+/// a transaction it discards the statement's part alone.
 pub fn rollback(st: &mut kv::Store) -> Result<(), String> {
+    if st.tx {
+        if !st.stmt_open { return Err("no batch is open") }
+        st.stmt_open = false
+        return rewind(st, st.stmt_start)
+    }
     if !st.in_batch { return Err("no batch is open") }
-    st.cur_off = st.batch_start
-    st.staged.clear()
-    st.pending.clear()
     st.in_batch = false
-    // Bytes the batch never wrote need no rewind; bytes it wrote early, or a
-    // write that failed part-way, are cut back so the file ends where the store
-    // says it does.
-    st.pending_at = st.batch_start
-    if !st.touched { return Ok(()) }
+    let rewound = rewind(st, st.batch_start)
     st.touched = false
+    rewound
+}
+
+// Cuts the log back to `off`: the staged changes go, and bytes written past
+// `off`, early or by a write that failed part-way, are cut from the file so it
+// ends where the store says it does.
+fn rewind(st: &mut kv::Store, off: i64) -> Result<(), String> {
+    st.staged.clear()
+    st.cur_off = off
+    if off >= st.pending_at {
+        st.pending.truncate(off - st.pending_at)
+        return Ok(())
+    }
+    st.pending.clear()
+    st.pending_at = off
+    if !st.touched { return Ok(()) }
     match st.data {
         Some(f) => {
-            match f.set_len(st.batch_start) {
+            match f.set_len(off) {
                 Ok(_) => Ok(())
                 Err(e) => Err("rollback: " + e.message())
             }
         }
         None => Ok(())
     }
+}
+
+/// Opens a transaction: one batch that several statements write, each
+/// opening and committing its part with `begin` and `commit`. The batch
+/// becomes durable at `commit_tx`, and `rollback_tx`, or a crash before it,
+/// discards every part.
+pub fn begin_tx(st: &mut kv::Store) -> Result<(), String> {
+    begin(st)?
+    st.tx = true
+    st.stmt_open = false
+    st.priors = #[]
+    st.prior_keys = #{}
+    st.prior_tops = {}
+    st.tx_live = st.live_bytes
+    st.tx_dead = st.dead_bytes
+    st.tx_hashed = st.hashed_rows
+    st.tx_tables = st.tables.len()
+    Ok(())
+}
+
+/// Makes the open transaction durable. A commit that cannot be made durable
+/// is rolled back whole.
+pub fn commit_tx(st: &mut kv::Store) -> Result<(), String> {
+    if !st.tx { return Err("no transaction is open") }
+    if st.stmt_open { return Err("a statement of the transaction is still open") }
+    let mut landed = kv::stage(st, "", log::KIND_COMMIT, #[], log::record_crc("", #[])).map(|_| ())
+    if landed.is_ok() { landed = kv::flush_pending(st) }
+    if landed.is_ok() && st.durable { landed = st.sync() }
+    if let Err(e) = landed {
+        return Err(match rollback_tx(st) {
+            Ok(()) => e
+            Err(re) => e + "; " + re
+        })
+    }
+    st.tx = false
+    st.in_batch = false
+    st.touched = false
+    st.priors = #[]
+    st.prior_keys = #{}
+    st.prior_tops = {}
+    if compact::due(st) {
+        if let Err(e) = compact::compact_dirty(st) {
+            st.faults.push("automatic merge: " + e +
+                "; merging is left to the caller until the store is opened again")
+            compact::set_ratio(st, 0.0)
+        }
+    }
+    Ok(())
+}
+
+/// Discards the open transaction: the log is cut back to where it began and
+/// the index holds again what it held then.
+pub fn rollback_tx(st: &mut kv::Store) -> Result<(), String> {
+    if !st.tx { return Err("no transaction is open") }
+    st.tx = false
+    st.stmt_open = false
+    for p in st.priors {
+        if p.tid >= 0 && p.tid < st.tx_tables && p.rid >= 1 {
+            let s = 3 * p.rid
+            if st.tables[p.tid].slots.len() < s + 3 { st.tables[p.tid].slots.resize(s + 3, 0) }
+            st.tables[p.tid].slots[s] = p.words.0
+            st.tables[p.tid].slots[s + 1] = p.words.1
+            st.tables[p.tid].slots[s + 2] = p.words.2
+        }
+        if let Some(e) = p.entry {
+            st.index.insert(p.key, e)
+        } else {
+            let _ = st.index.remove(p.key)
+        }
+    }
+    for (tid, (top, live)) in st.prior_tops {
+        if tid < st.tx_tables {
+            st.tables[tid].top = top
+            st.tables[tid].live = live
+        }
+    }
+    st.tables.truncate(st.tx_tables)
+    st.live_bytes = st.tx_live
+    st.dead_bytes = st.tx_dead
+    st.hashed_rows = st.tx_hashed
+    st.priors = #[]
+    st.prior_keys = #{}
+    st.prior_tops = {}
+    rollback(st)
+}
+
+// Notes what the index holds for the key `change` writes, the first time the
+// transaction writes it.
+fn keep_prior(st: &mut kv::Store, change: Staged) {
+    if st.prior_keys.contains(change.key) { return }
+    st.prior_keys.insert(change.key)
+    let tid, rid = if change.tid >= 0 { (change.tid, change.rid) } else { rows::locate_row(st, change.key) }
+    let mut words = (0, 0, 0)
+    if tid >= 0 {
+        if !st.prior_tops.contains(tid) { st.prior_tops[tid] = (st.tables[tid].top, st.tables[tid].live) }
+        let s = 3 * rid
+        if rid >= 1 && s + 2 < st.tables[tid].slots.len() {
+            words = (st.tables[tid].slots[s], st.tables[tid].slots[s + 1], st.tables[tid].slots[s + 2])
+        }
+    }
+    st.priors.push(Prior { key: change.key, tid, rid, words, entry: st.index.get(change.key) })
 }
 
 /// Rewinds the open batch and answers what to report for `e`, the failure that
@@ -110,8 +265,9 @@ pub fn undo(st: &mut kv::Store, e: String) -> String {
 }
 
 // A write outside an explicit batch is a batch of one, so every write is
-// atomic and durable whether or not the caller asked for a transaction.
-pub(package) fn solo(st: &mut kv::Store) -> bool { !st.in_batch }
+// atomic and durable whether or not the caller asked for a transaction. Inside
+// a transaction, a write outside a statement's part is a part of its own.
+pub(package) fn solo(st: &mut kv::Store) -> bool { !st.in_batch || (st.tx && !st.stmt_open) }
 
 // A key written earlier in this batch is present for the batch's own purposes,
 // even though the index will not show it until the batch commits.

@@ -299,7 +299,7 @@ fn move_table(st: &mut kv::Store, tid: i64, merging: Vec<i64>, out: &mut Out, me
         let gc = st.tables[tid].slots[s + 1]
         if gc == 0 || !merging.contains(log::gc_gen(gc)) { continue }
         let head = rows::row_record_len(st, tid, rid, 0)
-        let at = match rows::locate(st, &mut cur, rid) {
+        let at = match rows::locate(*st, &mut cur, rid) {
             rows::Place::Absent => return Err("compact: row " + rid.to_string() + " of " + st.tables[tid].name + " went missing during the merge")
             rows::Place::Fault(e) => return Err("compact: " + e)
             rows::Place::Resident(a, b) => copy_row(out, st.resident_bytes, a - head, b, gc)?
@@ -714,7 +714,7 @@ mod tests {
     // The dense index of table `t` and the hash index, as words and keys, for
     // comparing what two opens built.
     fn index_of(st: &mut kv::Store) -> (Vec<i64>, Vec<String>) {
-        let tid = kv::rows::table_id(st, "t")
+        let tid = kv::rows::table_id(*st, "t")
         let mut keys: Vec<String> = #[]
         for k in st.index.keys() {
             let e = st.index.get(k).unwrap_or(kv::Entry { file: 0, offset: 0, vlen: 0, crc: 0 })
@@ -729,16 +729,16 @@ mod tests {
         let dir = fresh("compact_row_order")
         let mut st = backwards(dir)
         assert(super::run(&mut st).is_ok())
-        let tid = kv::rows::table_id(&mut st, "t")
+        let tid = kv::rows::table_id(st, "t")
         let mut last: i64 = -1
         for rid in 1..61 {
             if rid == 7 { continue }
             let at = kv::log::loc_offset(st.tables[tid].slots[3 * rid])
             assert(at > last, "row " + rid.to_string() + " follows the row before it")
             last = at
-            assert_eq(kv::rows::read(&mut st, tid, rid), kv::Read::Value(("row-" + rid.to_string()).as_bytes()))
+            assert_eq(kv::rows::read(st, tid, rid), kv::Read::Value(("row-" + rid.to_string()).as_bytes()))
         }
-        assert(matches(kv::rows::read(&mut st, tid, 7), kv::Read::Absent))
+        assert(matches(kv::rows::read(st, tid, 7), kv::Read::Absent))
         assert_eq(st.len(), 61)
     }
 
@@ -759,7 +759,7 @@ mod tests {
             Ok(()) => assert(false, "a damaged record is not copied into the merge")
             Err(e) => assert(e.contains("header"), "got: " + e)
         }
-        assert_eq(kv::rows::read(&mut st, tid, 2), kv::Read::Value(#[4u8, 5, 6]), "the store is as it was")
+        assert_eq(kv::rows::read(st, tid, 2), kv::Read::Value(#[4u8, 5, 6]), "the store is as it was")
     }
 
     #[test]

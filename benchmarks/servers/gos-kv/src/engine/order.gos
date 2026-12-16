@@ -17,14 +17,14 @@ pub(package) const ROWID: i64 = -2
 /// What an `ORDER BY` names in `def`: a column index, [`ROWID`], or an error
 /// naming the column the table does not have.
 pub(package) fn resolve(def: &mut engine::TableDef, name: String) -> Result<i64, String> {
-    if name.to_lowercase() == schema::ROWID { return Ok(ROWID) }
+    if schema::names_rowid(def, name) { return Ok(ROWID) }
     schema::col_index(def, name)
 }
 
 /// The matching rows, whole, ordered by `by` ([`NONE`], [`ROWID`] or a column
 /// index) and cut to the window `offset` / `limit`, where a negative `limit`
 /// takes every row.
-pub(package) fn rows(eng: &mut engine::Engine, def: &mut engine::TableDef, filter: filter::Filter, by: i64, asc: bool, limit: i64, offset: i64) -> Result<Vec<engine::Row>, String> {
+pub(package) fn rows(eng: engine::Engine, def: &mut engine::TableDef, filter: filter::Filter, by: i64, asc: bool, limit: i64, offset: i64) -> Result<Vec<engine::Row>, String> {
     if by == NONE || by == ROWID {
         let cap = if limit < 0 { -1 } else { limit + offset }
         let walk = scan::table(eng, def, filter, scan::Want::Values, cap, by == ROWID && !asc, scan::no_top())?
@@ -43,13 +43,13 @@ pub(package) fn rows(eng: &mut engine::Engine, def: &mut engine::TableDef, filte
     }
     let mut walk = scan::table(eng, def, filter, scan::Want::Top, -1, false, scan::top_of(by, asc, limit + offset))?
     let ranked = scan::ranked(&mut walk.top)
-    let tid = kv::rows::table_id(&mut eng.store, def.name)
+    let tid = kv::rows::table_id(eng.store, def.name)
     let mut out: Vec<engine::Row> = #[]
     // Rows before the offset were needed to place the window and are not
     // answered, so they are never read whole.
     for i in offset..ranked.len() {
         let rid = ranked[i]
-        match kv::rows::read(&mut eng.store, tid, rid) {
+        match kv::rows::read(eng.store, tid, rid) {
             kv::Read::Value(bytes) => out.push(engine::Row { rowid: rid, vals: codec::decode_row(bytes, def.cols.len())? })
             kv::Read::Absent => return Err("row " + rid.to_string() + " of " + def.name + " went missing inside one statement")
             kv::Read::Fault(e) => return Err(e)

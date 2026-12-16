@@ -38,7 +38,7 @@ fn run(dir: String) -> Result<(), String> {
     let mut db = engine::open(dir, read_only: true)?
 
     through_the_cache(&mut db)?
-    through_a_prepared_statement(&mut db)?
+    through_a_prepared_statement(db)?
     straight_at_the_store(&mut db)?
     plain_keys(&mut db)?
     Ok(())
@@ -82,7 +82,7 @@ fn through_the_cache(db: &mut engine::Engine) -> Result<(), String> {
 
 // A `SELECT ... WHERE rowid = ?` is recognised as a keyed read and takes the
 // same path, with the projection the statement asks for.
-fn through_a_prepared_statement(db: &mut engine::Engine) -> Result<(), String> {
+fn through_a_prepared_statement(db: engine::Engine) -> Result<(), String> {
     heading("through a prepared statement: plan.read_json, read_row, read_bytes")
 
     let mut whole = engine::plan::prepare(db, "SELECT * FROM users WHERE rowid = ?")?
@@ -127,15 +127,15 @@ fn through_a_prepared_statement(db: &mut engine::Engine) -> Result<(), String> {
 fn straight_at_the_store(db: &mut engine::Engine) -> Result<(), String> {
     heading("straight at the store: kv::rows")
 
-    let tid = kv::rows::table_id(&mut db.store, "users")
+    let tid = kv::rows::table_id(db.store, "users")
     println("  table id: {}", tid)
-    println("  live rows: {}", kv::rows::count(&mut db.store, tid))
+    println("  live rows: {}", kv::rows::count(db.store, tid))
     println("  highest id ever assigned: {}", kv::rows::last_id(&mut db.store, tid))
-    println("  holds row 4 without reading it: {}", kv::rows::holds(&mut db.store, tid, 4))
-    println("  holds the deleted row 5: {}", kv::rows::holds(&mut db.store, tid, 5))
+    println("  holds row 4 without reading it: {}", kv::rows::holds(db.store, tid, 4))
+    println("  holds the deleted row 5: {}", kv::rows::holds(db.store, tid, 5))
 
     for rid in #[1, 5] {
-        match kv::rows::read(&mut db.store, tid, rid) {
+        match kv::rows::read(db.store, tid, rid) {
             kv::Read::Value(bytes) => {
                 let vals = codec::decode_row(bytes, 4)?
                 let mut parts: Vec<String> = #[]

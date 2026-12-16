@@ -1,4 +1,4 @@
-use {crate::engine, crate::codec, crate::kv, super::scan}
+use {crate::engine, crate::codec, crate::kv, crate::sql, super::scan, super::refs}
 
 // ALTER TABLE: a column added to or dropped from a table that already holds
 // rows.
@@ -9,9 +9,9 @@ use {crate::engine, crate::codec, crate::kv, super::scan}
 // that disagrees with its rows.
 
 /// Adds `col` to the end of `table`'s columns, NULL in every row already there.
-pub(package) fn add_column(eng: &mut engine::Engine, table: String, col: String, tag: u8, if_not_exists: bool) -> Result<engine::QueryResult, String> {
+pub(package) fn add_column(eng: &mut engine::Engine, table: String, col: String, tag: u8, if_not_exists: bool, required: bool, refers: sql::Ref) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     if schema::col_index(&mut def, col).is_ok() {
         if if_not_exists { return Ok(engine::empty_result()) }
         return Err("alter: " + table + " already has a column '" + col + "'")
@@ -19,8 +19,20 @@ pub(package) fn add_column(eng: &mut engine::Engine, table: String, col: String,
     let mut grown = def
     grown.cols.push(col)
     grown.tags.push(tag)
+    let constrained = required || refers.table != ""
+    if constrained || !def.required.is_empty() {
+        while grown.required.len() < def.cols.len() { grown.required.push(false) }
+        while grown.refs.len() < def.cols.len() { grown.refs.push(sql::Ref {}) }
+        grown.required.push(required)
+        grown.refs.push(refers)
+    }
+    refs::check_declared(eng, grown)?
     let rows = every_row(eng, &mut def)?
-    let tid = kv::rows::table_id(&mut eng.store, table)
+    if required && !rows.is_empty() {
+        return Err("alter: " + table + " holds rows, which a NOT NULL column '" + col + "' would leave NULL; add it without NOT NULL and fill it first")
+    }
+    let referring = refers.table != ""
+    let tid = kv::rows::table_id(eng.store, table)
     kv::batch::begin(&mut eng.store)?
     for row in rows {
         let mut vals = row.vals
@@ -32,8 +44,14 @@ pub(package) fn add_column(eng: &mut engine::Engine, table: String, col: String,
     if let Err(e) = eng.store.put(engine::schema_key(table), schema::encode(grown)) {
         return Err(kv::batch::undo(&mut eng.store, e))
     }
+    if referring {
+        if let Err(e) = eng.store.put(index::declaration_key(table, col), #[]) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
     kv::batch::commit(&mut eng.store)?
     eng.tables.insert(table, grown)
+    if referring { index::attach(eng, table, col, grown.cols.len() - 1)? }
     eng.schema_gen += 1
     Ok(engine::empty_result())
 }
@@ -41,7 +59,7 @@ pub(package) fn add_column(eng: &mut engine::Engine, table: String, col: String,
 /// Drops `col` from `table`, with any index or unique constraint that names it.
 pub(package) fn drop_column(eng: &mut engine::Engine, table: String, col: String, if_exists: bool) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     let ci = match schema::col_index(&mut def, col) {
         Ok(i) => i
         Err(e) => {
@@ -50,16 +68,27 @@ pub(package) fn drop_column(eng: &mut engine::Engine, table: String, col: String
         }
     }
     let name = def.cols[ci]
+    if ci == def.key {
+        return Err("alter: " + name + " is the primary key of " + table + ", the row id; it cannot be dropped")
+    }
     if def.cols.len() == 1 {
         return Err("alter: " + name + " is the only column of " + table + "; drop the table instead")
+    }
+    for r in refs::referrers(eng, table) {
+        if r.target == ci && !(r.table == table && r.ci == ci) {
+            return Err(refs::VIOLATION + ": " + r.table + "." + r.col + " refers to " + table + "." + name + "; drop it first")
+        }
     }
     let mut shrunk = def
     let _ = shrunk.cols.remove(ci)
     let _ = shrunk.tags.remove(ci)
-    let indexed = index::of(eng, table, name) >= 0
+    if ci < shrunk.required.len() { let _ = shrunk.required.remove(ci) }
+    if ci < shrunk.refs.len() { let _ = shrunk.refs.remove(ci) }
+    if ci < shrunk.key { shrunk.key -= 1 }
+    let indexed = index::of(*eng, table, name) >= 0
     let constraints = unique::naming(eng, table, name)
     let rows = every_row(eng, &mut def)?
-    let tid = kv::rows::table_id(&mut eng.store, table)
+    let tid = kv::rows::table_id(eng.store, table)
     kv::batch::begin(&mut eng.store)?
     for row in rows {
         let mut vals = row.vals
@@ -102,7 +131,7 @@ pub(package) fn drop_column(eng: &mut engine::Engine, table: String, col: String
 // Every row of the table, whole, in rowid order.
 fn every_row(eng: &mut engine::Engine, def: &mut engine::TableDef) -> Result<Vec<engine::Row>, String> {
     let all = filter::compile(def, #[])?
-    Ok(scan::table(eng, def, all, scan::Want::Values, -1, false, scan::no_top())?.rows)
+    Ok(scan::table(*eng, def, all, scan::Want::Values, -1, false, scan::no_top())?.rows)
 }
 
 #[cfg(test)]
@@ -195,9 +224,9 @@ mod tests {
         let mut eng = opened(fresh("alter_prepared"))
         assert_eq(run(&mut eng, "CREATE TABLE t (a INT32, b TEXT)"), 0)
         assert_eq(run(&mut eng, "INSERT INTO t VALUES (1, 'x')"), 1)
-        let mut all = engine::plan::prepare(&mut eng, "SELECT * FROM t").unwrap_or_else(|e| panic(e))
+        let mut all = engine::plan::prepare(eng, "SELECT * FROM t").unwrap_or_else(|e| panic(e))
         assert_eq(run(&mut eng, "ALTER TABLE t DROP COLUMN a"), 0)
-        match all.run(&mut eng, #[]) {
+        match all.run(eng, #[]) {
             Ok(mut res) => assert_eq(res.render(), #["x"])
             Err(e) => panic(e)
         }

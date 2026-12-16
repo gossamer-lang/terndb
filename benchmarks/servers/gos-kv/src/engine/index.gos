@@ -46,7 +46,7 @@ pub(package) fn split_key(key: String) -> (String, String) {
 }
 
 /// The index on `table`.`col`, or -1 when the column has none.
-pub fn of(eng: &mut engine::Engine, table: String, col: String) -> i64 {
+pub fn of(eng: engine::Engine, table: String, col: String) -> i64 {
     let mut i: i64 = 0
     while i < eng.indexes.len() {
         if eng.indexes[i].table == table && eng.indexes[i].col == col { return i }
@@ -75,7 +75,7 @@ pub(package) fn attach(eng: &mut engine::Engine, table: String, col: String, ci:
 // Drops the index on one column, closing the gap the removal leaves so every
 // later index keeps a place in the vector.
 pub(package) fn detach(eng: &mut engine::Engine, table: String, col: String) {
-    let ix = of(eng, table, col)
+    let ix = of(*eng, table, col)
     if ix >= 0 { let _ = eng.indexes.remove(ix) }
 }
 
@@ -95,14 +95,14 @@ pub(package) fn detach_table(eng: &mut engine::Engine, table: String) {
 fn build(eng: &mut engine::Engine, ix: i64) -> Result<(), String> {
     let table = eng.indexes[ix].table
     let ci = eng.indexes[ix].ci
-    let tid = kv::rows::table_id(&mut eng.store, table)
+    let tid = kv::rows::table_id(eng.store, table)
     let top = kv::rows::last_id(&mut eng.store, tid)
     let width = ci + 1
     let mut cur = kv::rows::cursor(tid, 1)
     for rid in 1..top + 1 {
         // A row the table holds has to be readable for the index over it to
         // describe the table; one that is not stops the index being built.
-        let vals = match kv::rows::locate(&mut eng.store, &mut cur, rid) {
+        let vals = match kv::rows::locate(eng.store, &mut cur, rid) {
             kv::rows::Place::Absent => continue
             kv::rows::Place::Fault(e) => return Err(e)
             kv::rows::Place::Resident(start, end) => codec::decode_row_at(eng.store.resident_bytes, start, end, width)

@@ -55,6 +55,9 @@ fn parse_create(p: &mut Parser) -> Result<sql::Stmt, String> {
     let name = take_word(p)?
     expect_punct(p, "(")?
     let mut cols: Vec<(String, u8)> = #[]
+    let mut required: Vec<bool> = #[]
+    let mut refs: Vec<sql::Ref> = #[]
+    let mut key: i64 = -1
     loop {
         let cn = take_word(p)?
         let tn = take_word(p)?
@@ -63,12 +66,65 @@ fn parse_create(p: &mut Parser) -> Result<sql::Stmt, String> {
         for existing in cols {
             if existing.0.to_lowercase() == cn.to_lowercase() { return Err("create: duplicate column '" + cn + "'") }
         }
+        if take_word_opt(p, "PRIMARY") {
+            expect_word(p, "KEY")?
+            if key >= 0 { return Err("create: a table has one primary key; '" + cn + "' would be a second") }
+            if tag != codec::TAG_I64 { return Err("create: a primary key is INT64, the row id; '" + cn + "' is " + tn) }
+            key = cols.len()
+        }
+        let needed, refers = take_constraints(p, cn)?
         cols.push((cn, tag))
+        required.push(needed)
+        refs.push(refers)
         if take_punct(p, ",") { continue }
         break
     }
     expect_punct(p, ")")?
-    Ok(sql::Stmt::Create { name, cols, if_not_exists: guarded })
+    Ok(sql::Stmt::Create { name, cols, if_not_exists: guarded, key, required, refs })
+}
+
+// The NOT NULL and REFERENCES a column declaration may carry after its type,
+// in either order.
+fn take_constraints(p: &mut Parser, col: String) -> Result<(bool, sql::Ref), String> {
+    let mut required = false
+    let mut refs = sql::Ref {}
+    loop {
+        if take_word_opt(p, "NOT") {
+            expect_word(p, "NULL")?
+            required = true
+            continue
+        }
+        if take_word_opt(p, "REFERENCES") {
+            if refs.table != "" { return Err("create: '" + col + "' refers to two tables") }
+            refs.table = take_word(p)?
+            if take_punct(p, "(") {
+                refs.col = take_word(p)?
+                expect_punct(p, ")")?
+            }
+            if take_word_opt(p, "ON") {
+                expect_word(p, "DELETE")?
+                refs.on_delete = if take_word_opt(p, "CASCADE") {
+                    sql::ON_DELETE_CASCADE
+                } else if take_word_opt(p, "RESTRICT") {
+                    sql::ON_DELETE_RESTRICT
+                } else if take_word_opt(p, "NO") {
+                    expect_word(p, "ACTION")?
+                    sql::ON_DELETE_RESTRICT
+                } else if take_word_opt(p, "SET") {
+                    expect_word(p, "NULL")?
+                    sql::ON_DELETE_SET_NULL
+                } else {
+                    return Err("parse: ON DELETE takes RESTRICT, CASCADE, SET NULL or NO ACTION, got '" + p.toks[p.pos].text + "'")
+                }
+            }
+            continue
+        }
+        break
+    }
+    if required && refs.on_delete == sql::ON_DELETE_SET_NULL {
+        return Err("create: '" + col + "' is NOT NULL, so a delete cannot set it to NULL")
+    }
+    Ok((required, refs))
 }
 
 fn parse_drop(p: &mut Parser) -> Result<sql::Stmt, String> {
@@ -105,7 +161,8 @@ fn parse_alter(p: &mut Parser) -> Result<sql::Stmt, String> {
         let tn = take_word(p)?
         let tag = codec::tag_for_type_name(tn)
         if tag == 0 { return Err("alter: unknown column type '" + tn + "'") }
-        return Ok(sql::Stmt::AddColumn { table, col, tag, if_not_exists: guarded })
+        let required, refs = take_constraints(p, col)?
+        return Ok(sql::Stmt::AddColumn { table, col, tag, if_not_exists: guarded, required, refs })
     }
     if take_word_opt(p, "DROP") {
         let _ = take_word_opt(p, "COLUMN")
@@ -263,20 +320,35 @@ fn parse_delete(p: &mut Parser) -> Result<sql::Stmt, String> {
 fn parse_conds(p: &mut Parser) -> Result<Vec<sql::Cond>, String> {
     let mut conds: Vec<sql::Cond> = #[]
     loop {
-        let col = take_word(p)?
-        let t = p.toks[p.pos]
-        if t.kind != sql::T_PUNCT { return Err("parse: expected a comparison operator after '" + col + "'") }
-        let op = match sql::op_code(t.text) {
-            Some(o) => o
-            None => return Err("parse: '" + t.text + "' is not a comparison operator")
+        if take_punct(p, "(") {
+            // A group is numbered by where it starts, which no other group shares.
+            let group = conds.len()
+            loop {
+                conds.push(parse_cond(p, group)?)
+                if take_word_opt(p, "OR") { continue }
+                break
+            }
+            expect_punct(p, ")")?
+        } else {
+            conds.push(parse_cond(p, -1)?)
         }
-        p.pos += 1
-        conds.push(sql::Cond { col, op, val: parse_value(p)? })
         if take_word_opt(p, "AND") { continue }
-        if take_word_opt(p, "OR") { return Err("parse: OR is not supported; WHERE takes an AND of comparisons") }
+        if take_word_opt(p, "OR") { return Err("parse: comparisons joined by OR go in parentheses: WHERE (a = 1 OR b = 2)") }
         break
     }
     Ok(conds)
+}
+
+fn parse_cond(p: &mut Parser, group: i64) -> Result<sql::Cond, String> {
+    let col = take_word(p)?
+    let t = p.toks[p.pos]
+    if t.kind != sql::T_PUNCT && t.kind != sql::T_WORD { return Err("parse: expected a comparison operator after '" + col + "'") }
+    let op = match sql::op_code(t.text) {
+        Some(o) => o
+        None => return Err("parse: '" + t.text + "' is not a comparison operator")
+    }
+    p.pos += 1
+    Ok(sql::Cond { col, op, val: parse_value(p)?, group })
 }
 
 fn parse_value(p: &mut Parser) -> Result<codec::Value, String> {
@@ -741,8 +813,25 @@ mod tests {
     #[test]
     fn parse_errors_name_what_was_expected() {
         match super::parse("SELECT * FROM t WHERE a = 1 OR b = 2") {
-            Ok(_) => assert(false, "OR is not in the grammar")
-            Err(e) => assert(e.contains("OR"), "the error should mention OR, got: " + e)
+            Ok(_) => assert(false, "an OR outside parentheses is ambiguous beside AND")
+            Err(e) => assert(e.contains("parentheses"), "the error should say where OR goes, got: " + e)
+        }
+        match super::parse("SELECT * FROM t WHERE a = 1 AND (b LIKE 'x%' OR c ILIKE ?)") {
+            Ok(sql::Stmt::Select(s)) => {
+                assert_eq(s.conds.map(|c| c.group), #[-1, 1, 1])
+                assert_eq(s.conds.map(|c| c.op), #[sql::OP_EQ, sql::OP_LIKE, sql::OP_ILIKE])
+            }
+            Ok(_) => assert(false, "expected a SELECT statement")
+            Err(e) => assert(false, e)
+        }
+        match super::parse("CREATE TABLE t (id INT64 PRIMARY KEY, p INT64 NOT NULL REFERENCES u (id) ON DELETE CASCADE, q TEXT REFERENCES v ON DELETE SET NULL)") {
+            Ok(sql::Stmt::Create { required, refs, .. }) => {
+                assert_eq(required, #[false, true, false])
+                assert_eq(refs[1], sql::Ref { table: "u", col: "id", on_delete: sql::ON_DELETE_CASCADE })
+                assert_eq(refs[2], sql::Ref { table: "v", col: "", on_delete: sql::ON_DELETE_SET_NULL })
+            }
+            Ok(_) => assert(false, "expected a CREATE statement")
+            Err(e) => assert(false, e)
         }
         match super::parse("CREATE TABLE t (a BLOB)") {
             Ok(_) => assert(false, "BLOB is not a type")

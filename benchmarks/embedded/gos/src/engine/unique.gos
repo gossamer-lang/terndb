@@ -97,11 +97,11 @@ fn build(eng: &mut engine::Engine, ux: i64) -> Result<(), String> {
     for ci in eng.uniques[ux].cis {
         if ci + 1 > width { width = ci + 1 }
     }
-    let tid = kv::rows::table_id(&mut eng.store, table)
+    let tid = kv::rows::table_id(eng.store, table)
     let top = kv::rows::last_id(&mut eng.store, tid)
     let mut cur = kv::rows::cursor(tid, 1)
     for rid in 1..top + 1 {
-        let vals = match kv::rows::locate(&mut eng.store, &mut cur, rid) {
+        let vals = match kv::rows::locate(eng.store, &mut cur, rid) {
             kv::rows::Place::Absent => continue
             kv::rows::Place::Fault(e) => return Err(e)
             kv::rows::Place::Resident(start, end) => codec::decode_row_at(eng.store.resident_bytes, start, end, width)

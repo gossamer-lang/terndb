@@ -16,6 +16,11 @@ pub(package) struct Filter {
     /// narrowed to it is reported against the column that refused it.
     pub(package) names: Vec<String>
     pub(package) ops: Vec<u8>
+    /// Each comparison's OR group, or -1 for one the row must pass on its
+    /// own; a group's comparisons sit next to each other.
+    pub(package) groups: Vec<i64>
+    /// Whether any comparison belongs to an OR group.
+    pub(package) grouped: bool
     pub(package) vals: Vec<codec::Value>
     /// The column tag each comparison narrows its value to, kept so a bound
     /// parameter can be narrowed the same way a literal was.
@@ -29,9 +34,13 @@ pub(package) struct Filter {
     pub(package) id_eq_arg: i64
 }
 
+/// The column a comparison of a table without a key column names when it
+/// compares the row id.
+pub(package) const ROWID_COL: i64 = -1
+
 fn empty() -> Filter {
     Filter {
-        cols: #[], names: #[], ops: #[], vals: #[], tags: #[]
+        cols: #[], names: #[], ops: #[], groups: #[], grouped: false, vals: #[], tags: #[]
         id_ops: #[], id_vals: #[], id_args: #[], id_eq: -1, id_eq_arg: -1
     }
 }
@@ -39,7 +48,25 @@ fn empty() -> Filter {
 pub(package) fn compile(def: &mut engine::TableDef, conds: Vec<sql::Cond>) -> Result<Filter, String> {
     let mut f = empty()
     for cond in conds {
-        if cond.col.to_lowercase() == schema::ROWID {
+        let pattern = cond.op == sql::OP_LIKE || cond.op == sql::OP_ILIKE
+        if schema::names_rowid(def, cond.col) && !pattern && cond.group >= 0 {
+            // Inside a group the row id is tested with the row, like any
+            // column: the key column holds it, and a table without one
+            // answers it from where the row sits.
+            let is_param = cond.val.tag == codec::TAG_PARAM
+            if !is_param && !codec::is_int(cond.val.tag) {
+                return Err("rowid compares against a whole number, not " + codec::type_name_for_tag(cond.val.tag))
+            }
+            f.cols.push(if def.key >= 0 { def.key } else { ROWID_COL })
+            f.names.push(if def.key >= 0 { def.cols[def.key] } else { "rowid" })
+            f.ops.push(cond.op)
+            f.groups.push(cond.group)
+            f.grouped = true
+            f.tags.push(codec::TAG_I64)
+            f.vals.push(cond.val)
+            continue
+        }
+        if schema::names_rowid(def, cond.col) && !pattern {
             let is_param = cond.val.tag == codec::TAG_PARAM
             if !is_param && !codec::is_int(cond.val.tag) {
                 return Err("rowid compares against a whole number, not " + codec::type_name_for_tag(cond.val.tag))
@@ -54,15 +81,20 @@ pub(package) fn compile(def: &mut engine::TableDef, conds: Vec<sql::Cond>) -> Re
             continue
         }
         let idx = schema::col_index(def, cond.col)?
+        if pattern && def.tags[idx] != codec::TAG_TEXT {
+            return Err(sql::op_text(cond.op) + " matches text; column '" + def.cols[idx] + "' is " + codec::type_name_for_tag(def.tags[idx]))
+        }
         f.cols.push(idx)
         f.names.push(def.cols[idx])
         f.ops.push(cond.op)
+        f.groups.push(cond.group)
+        if cond.group >= 0 { f.grouped = true }
         f.tags.push(def.tags[idx])
         // A placeholder is narrowed when it is bound, not now.
         f.vals.push(if cond.val.tag == codec::TAG_PARAM {
             cond.val
         } else {
-            coerce_for_compare(cond.val, def.tags[idx], def.cols[idx])?
+            operand(cond.op, cond.val, def.tags[idx], def.cols[idx])?
         })
     }
     Ok(f)
@@ -76,7 +108,7 @@ pub(package) fn bind(template: Filter, args: Vec<codec::Value>) -> Result<Filter
         if f.vals[i].tag != codec::TAG_PARAM { continue }
         let n = f.vals[i].i
         if n >= args.len() { return Err(missing_arg(n, args.len())) }
-        f.vals[i] = coerce_for_compare(args[n], f.tags[i], f.names[i])?
+        f.vals[i] = operand(f.ops[i], args[n], f.tags[i], f.names[i])?
     }
     for i in 0..f.id_args.len() {
         let n = f.id_args[i]
@@ -108,6 +140,100 @@ pub(package) fn id_holds(filter: &mut Filter, rid: i64) -> bool {
         i += 1
     }
     true
+}
+
+// The value a comparison tests against: a LIKE pattern is text as written,
+// and any other value is narrowed to the column's type.
+fn operand(op: u8, val: codec::Value, tag: u8, col: String) -> Result<codec::Value, String> {
+    if op == sql::OP_LIKE || op == sql::OP_ILIKE {
+        if val.tag != codec::TAG_TEXT {
+            return Err(sql::op_text(op) + " on '" + col + "' takes a text pattern, not " + codec::type_name_for_tag(val.tag))
+        }
+        return Ok(if op == sql::OP_ILIKE { codec::Value::text(val.s.to_lowercase()) } else { val })
+    }
+    coerce_for_compare(val, tag, col)
+}
+
+/// Whether `v` passes the comparison `op` against `want`. A comparison with
+/// NULL on either side never holds, as in SQL, where its answer is unknown.
+pub(package) fn cond_holds(op: u8, v: codec::Value, want: codec::Value) -> bool {
+    if v.tag == codec::TAG_NIL || want.tag == codec::TAG_NIL { return false }
+    if op == sql::OP_LIKE { return v.tag == codec::TAG_TEXT && like(v.s, want.s) }
+    if op == sql::OP_ILIKE { return v.tag == codec::TAG_TEXT && like(v.s.to_lowercase(), want.s) }
+    op_holds(op, schema::cmp_vals(v, want))
+}
+
+/// Whether the decoded row `vals` passes every comparison of `f`: each one
+/// outside a group, and at least one of each group.
+pub(package) fn row_holds(f: &mut Filter, vals: Vec<codec::Value>, rid: i64) -> bool {
+    let n = f.cols.len()
+    if !f.grouped {
+        let mut c: i64 = 0
+        while c < n {
+            if !cond_holds(f.ops[c], value_at(vals, f.cols[c], rid), f.vals[c]) { return false }
+            c += 1
+        }
+        return true
+    }
+    let mut c: i64 = 0
+    while c < n {
+        let g = f.groups[c]
+        if g < 0 {
+            if !cond_holds(f.ops[c], value_at(vals, f.cols[c], rid), f.vals[c]) { return false }
+            c += 1
+            continue
+        }
+        let mut any = false
+        while c < n && f.groups[c] == g {
+            if !any && cond_holds(f.ops[c], value_at(vals, f.cols[c], rid), f.vals[c]) { any = true }
+            c += 1
+        }
+        if !any { return false }
+    }
+    true
+}
+
+fn value_at(vals: Vec<codec::Value>, col: i64, rid: i64) -> codec::Value {
+    if col == ROWID_COL { codec::Value::int(rid) } else { vals[col] }
+}
+
+/// Whether `text` matches the LIKE `pattern`: `%` stands for any run of
+/// characters, `_` for any one, and `\` makes the character after it stand for
+/// itself.
+pub fn like(text: String, pattern: String) -> bool {
+    let t = text.chars().collect::<Vec<char>>()
+    let p = pattern.chars().collect::<Vec<char>>()
+    // The text position each pattern position can be reached at, walked one
+    // pattern element at a time, so a pattern of many `%` stays linear in the
+    // text for each of them.
+    let mut at: Vec<bool> = #[false; t.len() + 1]
+    at[0] = true
+    let mut i: i64 = 0
+    while i < p.len() {
+        let mut next: Vec<bool> = #[false; t.len() + 1]
+        if p[i] == '%' {
+            let mut reached = false
+            for k in 0..t.len() + 1 {
+                if at[k] { reached = true }
+                next[k] = reached
+            }
+            i += 1
+        } else {
+            let mut want = p[i]
+            let mut any = want == '_'
+            if want == '\\' && i + 1 < p.len() {
+                i += 1
+                want = p[i]
+                any = false
+            }
+            for k in 0..t.len() {
+                if at[k] && (any || t[k] == want) { next[k + 1] = true }
+            }
+            i += 1
+        }
+        at = next
+    }
+    at[t.len()]
 }
 
 pub(package) fn op_holds(op: u8, c: i64) -> bool {
@@ -206,6 +332,22 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_with_null_never_holds() {
+        let mut eng = opened(fresh("where_null"))
+        users(&mut eng)
+        assert_eq(run(&mut eng, "INSERT INTO users (name) VALUES ('dave')"), 1)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE at < '2030-01-01T00:00:00Z'"), 3)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE age <= 40"), 3)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE age != 30"), 2)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE age = NULL"), 0)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE (age < 26 OR name = 'dave')"), 2)
+        assert_eq(run(&mut eng, "CREATE INDEX ON users (age)"), 0)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE age = NULL"), 0, "an index lookup agrees")
+        assert_eq(run(&mut eng, "DELETE FROM users WHERE age < 100"), 3)
+        assert_eq(rows(&mut eng, "SELECT name FROM users"), #[#["dave"]])
+    }
+
+    #[test]
     fn a_filter_on_a_later_column_still_sees_it() {
         // Only the columns a statement reads are decoded, so a filter that
         // reaches the last column of a wide row is the case to pin down.
@@ -253,5 +395,45 @@ mod tests {
         // The comparisons a column can hold still answer.
         assert_eq(run(&mut eng, "SELECT * FROM users WHERE age = 30"), 1)
         assert_eq(run(&mut eng, "SELECT * FROM users WHERE score > 1"), 3, "an integer fits a float column")
+    }
+
+    #[test]
+    fn like_matches_runs_single_characters_and_escapes() {
+        assert(super::like("alice", "a%"))
+        assert(super::like("alice", "%ic%"))
+        assert(super::like("alice", "_lice"))
+        assert(!super::like("alice", "_ice"))
+        assert(super::like("", "%"))
+        assert(!super::like("50", "50\\%"))
+        assert(super::like("50%", "50\\%"))
+        assert(super::like("a_b", "a\\_b"))
+        assert(!super::like("axb", "a\\_b"))
+        assert(super::like("héllo", "h_llo"), "a character is one scalar, not one byte")
+    }
+
+    #[test]
+    fn where_takes_like_ilike_and_groups_joined_by_or() {
+        let mut eng = opened(fresh("where_like_or"))
+        users(&mut eng)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE name LIKE '%o%'"), 2)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE name LIKE 'A%'"), 0, "LIKE keeps case")
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE name ILIKE 'A%'"), 1)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE (name = 'alice' OR age > 35)"), 2)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE active = true AND (name ILIKE '%L%' OR age = 25)"), 2)
+        assert_eq(run(&mut eng, "SELECT * FROM users WHERE (name = 'x' OR name = 'y') AND (age = 1 OR age = 30)"), 0)
+        match eng.exec_args("SELECT name FROM users WHERE (name ILIKE ? OR name = ?) ORDER BY name", #[codec::Value::text("%OB"), codec::Value::text("carol")]) {
+            Ok(mut res) => assert_eq(res.render(), #["bob", "carol"])
+            Err(e) => assert(false, e)
+        }
+        assert(eng.exec("SELECT * FROM users WHERE age LIKE '3%'").is_err(), "LIKE matches text")
+        assert(eng.exec("SELECT * FROM users WHERE name = 'a' OR age = 1").is_err(), "an OR goes in parentheses")
+        assert_eq(rows(&mut eng, "SELECT name FROM users WHERE (rowid = 1 OR rowid = 3) ORDER BY name"), #[#["alice"], #["carol"]])
+        assert_eq(run(&mut eng, "CREATE TABLE keyed (id INT64 PRIMARY KEY, v TEXT)"), 0)
+        assert_eq(run(&mut eng, "INSERT INTO keyed (v) VALUES ('a'), ('b'), ('c')"), 3)
+        match eng.exec_args("SELECT v FROM keyed WHERE (id = ? OR id = ? OR v = 'b') ORDER BY v", #[codec::Value::int(1), codec::Value::int(3)]) {
+            Ok(mut res) => assert_eq(res.render(), #["a", "b", "c"])
+            Err(e) => assert(false, e)
+        }
+        assert_eq(run(&mut eng, "DELETE FROM keyed WHERE (id = 1 OR id = 2)"), 2)
     }
 }

@@ -132,6 +132,26 @@ pub struct Store {
     /// How many row-shaped keys the hash index has been handed, so a row that
     /// has only ever been held densely costs no hash probe to place.
     hashed_rows: i64
+    /// Whether the open batch is a transaction's, which several statements
+    /// write: each statement's part becomes visible as it ends, and the batch
+    /// becomes durable at the transaction's commit.
+    tx: bool = false
+    /// Whether a statement's part of the transaction is open, and where in
+    /// the log it began.
+    stmt_open: bool = false
+    stmt_start: i64 = 0
+    /// What the index held for each key the transaction changed, before it
+    /// changed it, which a rollback puts back.
+    priors: Vec<batch::Prior> = #[]
+    prior_keys: Set<String> = #{}
+    /// Each row table's highest row id and live count when the transaction
+    /// first changed it.
+    prior_tops: Map<i64, (i64, i64)> = {}
+    /// The accounting and the row tables as the transaction found them.
+    tx_live: i64 = 0
+    tx_dead: i64 = 0
+    tx_hashed: i64 = 0
+    tx_tables: i64 = 0
 }
 
 /// Opens the store in `dir`, rebuilding the index from the generations already there.
@@ -369,7 +389,7 @@ impl Store {
         if tid >= 0 {
             // The row read's answer is handed on as it stands, so a hit costs no
             // second carrier.
-            match rows::read(self, tid, rid) {
+            match rows::read(*self, tid, rid) {
                 Read::Value(v) => return Read::Value(v)
                 Read::Fault(e) => return Read::Fault(e)
                 Read::Absent => ()
@@ -391,7 +411,7 @@ impl Store {
     /// Whether `key` is live, without reading its value.
     pub fn contains(&mut self, key: String) -> bool {
         let tid, rid = rows::locate_row(self, key)
-        if tid >= 0 && rows::holds(self, tid, rid) { return true }
+        if tid >= 0 && rows::holds(*self, tid, rid) { return true }
         self.index.contains(key)
     }
 
@@ -418,9 +438,15 @@ impl Store {
     /// writer may open it; a batch still open is rolled back. A closed store
     /// refuses writes.
     pub fn close(&mut self) -> Result<(), String> {
-        let rewound = if self.in_batch { batch::rollback(self) } else { Ok(()) }
+        let rewound = if self.tx { batch::rollback_tx(self) } else if self.in_batch { batch::rollback(self) } else { Ok(()) }
         let synced = self.sync()
         self.data = None
+        // The folder is given up when close returns, whatever else still holds
+        // a copy of this store's handles.
+        if let Some(lock) = self.lock {
+            let _ = lock.unlock()
+            lock.close()
+        }
         self.lock = None
         rewound?
         synced
@@ -437,6 +463,16 @@ pub(package) fn reader_for(st: &mut Store, gen: i64) -> Option<fs::File> {
             Some(f)
         }
         None => None
+    }
+}
+
+/// The handle that reads generation `gen`: the one the store keeps, or, for a
+/// generation it opened none for, a fresh one it does not keep. A read takes
+/// the store by value and writes nothing to it, so reads run side by side.
+pub(package) fn reader(st: Store, gen: i64) -> Option<fs::File> {
+    match st.readers.get(gen) {
+        Some(f) => Some(f)
+        None => log::open_read(log::data_path(st.dir, gen))
     }
 }
 
@@ -717,14 +753,14 @@ mod tests {
         assert(writer.sync().is_ok())
 
         let mut reader = super::open(dir, true).unwrap_or_else(|e| panic(e))
-        let rt = kv::rows::table_id(&mut reader, "t")
+        let rt = kv::rows::table_id(reader, "t")
         assert(reader.put("k", #[1u8]).is_err())
         assert(kv::rows::write(&mut reader, rt, 2, #[1u8]).is_err())
         assert(kv::batch::begin(&mut reader).is_err())
         assert(kv::compact::run(&mut reader).is_err())
         assert(!kv::compact::due(&mut reader), "a reader never merges")
         // Reading still works, and sync is a no-op rather than a failure.
-        assert_eq(must_get_of(kv::rows::read(&mut reader, rt, 1)), #[1u8])
+        assert_eq(must_get_of(kv::rows::read(reader, rt, 1)), #[1u8])
         assert(reader.sync().is_ok())
     }
 

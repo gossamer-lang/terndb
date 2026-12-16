@@ -59,10 +59,10 @@ fn run(dir: String) -> Result<(), errors::Error> {
     // The statements of a transaction run with no other connection's between them.
     let mut tx = db.begin()?
     tx.execute_params("UPDATE users SET score = ? WHERE name = ?", [sql::Value::Float(9.5), sql::Value::Text("grace")])?
-    tx.execute_params("INSERT INTO users (email, name) VALUES (?, ?)", [sql::Value::Text("alan@example.com"), sql::Value::Text("alan")])?
+    tx.execute_params("INSERT INTO users (email, name, score, active) VALUES (?, ?, ?, ?)", [sql::Value::Text("alan@example.com"), sql::Value::Text("alan"), sql::Value::Float(3.5), sql::Value::Bool(true)])?
     tx.commit()?
 
-    // terndb completes each statement as it runs, so a rollback says what stayed.
+    // A rollback takes back every statement of its transaction: alan stays.
     let mut undone = db.begin()?
     undone.execute("DELETE FROM users WHERE name = 'alan'")?
     match undone.rollback() {

@@ -46,7 +46,7 @@ pub struct RowIndex {
 }
 
 /// The table `name` addresses, or -1 when no row of it has been seen.
-pub fn table_id(st: &mut kv::Store, name: String) -> i64 {
+pub fn table_id(st: kv::Store, name: String) -> i64 {
     let mut i: i64 = 0
     while i < st.tables.len() {
         if st.tables[i].name == name { return i }
@@ -57,7 +57,7 @@ pub fn table_id(st: &mut kv::Store, name: String) -> i64 {
 
 /// The table `name` addresses, opening its row index on the first sight of it.
 pub fn open_table(st: &mut kv::Store, name: String) -> i64 {
-    let found = table_id(st, name)
+    let found = table_id(*st, name)
     if found >= 0 { return found }
     let prefix = name + "/r/"
     st.tables.push(RowIndex { name, prefix, slots: #[], live: 0, top: 0 })
@@ -292,7 +292,7 @@ fn forget_hashed(st: &mut kv::Store, key: String) {
 /// A slot the index holds names a record the store must be able to produce, so
 /// a read that cannot is a [`kv::Read::Fault`] and not an absence: only a row
 /// never written or since deleted is [`kv::Read::Absent`].
-pub fn read(st: &mut kv::Store, tid: i64, rid: i64) -> kv::Read {
+pub fn read(st: kv::Store, tid: i64, rid: i64) -> kv::Read {
     if tid < 0 || rid < 1 { return kv::Read::Absent }
     // A row in a generation the store holds is copied out of memory rather
     // than read from the file.
@@ -316,7 +316,7 @@ pub fn read(st: &mut kv::Store, tid: i64, rid: i64) -> kv::Read {
     if gen == st.gen {
         if let Some(f) = st.data { return read_row_value(f, at, vlen, kcrc, log::gc_crc(gc), prefix, rid) }
     }
-    match kv::reader_for(st, gen) {
+    match kv::reader(st, gen) {
         Some(f) => read_row_value(f, at, vlen, kcrc, log::gc_crc(gc), prefix, rid)
         None => kv::Read::Fault(row_name(prefix, rid) + ": generation " + gen.to_string() +
             " cannot be opened")
@@ -411,7 +411,7 @@ fn window_for(cur: &mut Cursor, gen: i64) -> i64 {
 ///
 /// The value is checked against the checksum its slot carries before it is
 /// placed, so a damaged row is a [`Place::Fault`] exactly as [`read`] reports it.
-pub fn locate(st: &mut kv::Store, cur: &mut Cursor, rid: i64) -> Place {
+pub fn locate(st: kv::Store, cur: &mut Cursor, rid: i64) -> Place {
     let tid = cur.tid
     if tid < 0 || rid < 1 { return Place::Absent }
     let s = 3 * rid
@@ -449,7 +449,7 @@ pub fn locate(st: &mut kv::Store, cur: &mut Cursor, rid: i64) -> Place {
 //
 // The window reaches further the longer the walk has found each row next to the
 // one before it, and shrinks back to the one row when it jumps.
-fn refill(st: &mut kv::Store, cur: &mut Cursor, w: i64, gen: i64, rec: i64, at: i64, vlen: i64) -> Option<String> {
+fn refill(st: kv::Store, cur: &mut Cursor, w: i64, gen: i64, rec: i64, at: i64, vlen: i64) -> Option<String> {
     let follows = if cur.step > 0 { rec == cur.last_end[w] } else { at + vlen == cur.last_start[w] }
     if follows {
         let grown = (2 * cur.ahead[w]).max(2 * (at + vlen - rec))
@@ -464,7 +464,7 @@ fn refill(st: &mut kv::Store, cur: &mut Cursor, w: i64, gen: i64, rec: i64, at: 
     let f = if gen == st.gen && st.data.is_some() {
         st.data
     } else {
-        kv::reader_for(st, gen)
+        kv::reader(st, gen)
     }
     match f {
         Some(file) => {
@@ -497,7 +497,7 @@ fn refill(st: &mut kv::Store, cur: &mut Cursor, w: i64, gen: i64, rec: i64, at: 
 /// the caller hands straight to whatever reads it. Answering the buffer here
 /// instead would bind it to a local, and a bound container is a value of its
 /// own - a copy of the whole file per row read.
-pub fn span(st: &mut kv::Store, tid: i64, rid: i64) -> (i64, i64) {
+pub fn span(st: kv::Store, tid: i64, rid: i64) -> (i64, i64) {
     if tid < 0 || rid < 1 { return (0, 0) }
     let s = 3 * rid
     if s + 2 >= st.tables[tid].slots.len() { return (0, 0) }
@@ -521,7 +521,7 @@ pub fn span(st: &mut kv::Store, tid: i64, rid: i64) -> (i64, i64) {
 
 // Where generation `gen` starts inside the held bytes, or -1 when it is not
 // held.
-fn resident_base(st: &mut kv::Store, gen: i64) -> i64 {
+fn resident_base(st: kv::Store, gen: i64) -> i64 {
     for i in 0..st.resident_gens.len() {
         if st.resident_gens[i] == gen { return st.resident_base[i] }
     }
@@ -578,7 +578,7 @@ pub(package) fn admit_resident(st: &mut kv::Store) {
 }
 
 /// Whether table `tid` holds row `rid`, without reading it.
-pub fn holds(st: &mut kv::Store, tid: i64, rid: i64) -> bool {
+pub fn holds(st: kv::Store, tid: i64, rid: i64) -> bool {
     if tid < 0 || rid < 1 { return false }
     let s = 3 * rid + 1
     if s >= st.tables[tid].slots.len() { return false }
@@ -586,7 +586,7 @@ pub fn holds(st: &mut kv::Store, tid: i64, rid: i64) -> bool {
 }
 
 /// How many rows table `tid` holds.
-pub fn count(st: &mut kv::Store, tid: i64) -> i64 {
+pub fn count(st: kv::Store, tid: i64) -> i64 {
     if tid < 0 { return 0 }
     st.tables[tid].live
 }
@@ -661,9 +661,9 @@ mod tests {
         let tid = super::open_table(&mut st, "users")
         assert(kv::rows::write(&mut st, tid, 1, "a".as_bytes()).is_ok())
         assert(kv::rows::write(&mut st, tid, 3, "c".as_bytes()).is_ok())
-        assert_eq(value(kv::rows::read(&mut st, tid, 1)), "a".as_bytes())
-        assert(matches(kv::rows::read(&mut st, tid, 2), kv::Read::Absent), "an unused rowid is absent")
-        assert_eq(kv::rows::count(&mut st, tid), 2)
+        assert_eq(value(kv::rows::read(st, tid, 1)), "a".as_bytes())
+        assert(matches(kv::rows::read(st, tid, 2), kv::Read::Absent), "an unused rowid is absent")
+        assert_eq(kv::rows::count(st, tid), 2)
         assert_eq(kv::rows::last_id(&mut st, tid), 3)
         assert_eq(must_get(&mut st, "users/r/3"), "c".as_bytes(), "the string key still reaches the row")
         assert_eq(st.len(), 2, "len counts rows and plain keys together")
@@ -672,8 +672,8 @@ mod tests {
         assert_eq(kv::scan::count_prefix(&mut st, "users/r/"), 2)
         assert_eq(kv::scan::keys(&mut st, "users/r/"), #["users/r/1", "users/r/3"])
         assert(st.delete("users/r/1").unwrap_or(false), "a row deletes through its string key")
-        assert_eq(kv::rows::count(&mut st, tid), 1)
-        assert(matches(kv::rows::read(&mut st, tid, 1), kv::Read::Absent))
+        assert_eq(kv::rows::count(st, tid), 1)
+        assert(matches(kv::rows::read(st, tid, 1), kv::Read::Absent))
     }
 
     #[test]
@@ -689,18 +689,18 @@ mod tests {
         assert(kv::rows::remove(&mut st, tid, 250).unwrap_or(false))
         assert(st.sync().is_ok())
         let mut re = kv::open(dir, true).unwrap_or_else(|e| panic(e))
-        let rt = super::table_id(&mut re, "t")
+        let rt = super::table_id(re, "t")
         assert(rt >= 0, "the reopened store found the table by its row keys")
-        assert_eq(kv::rows::count(&mut re, rt), 499)
-        assert(matches(kv::rows::read(&mut re, rt, 250), kv::Read::Absent))
-        assert_eq(value(kv::rows::read(&mut re, rt, 500)), "v500".as_bytes())
+        assert_eq(kv::rows::count(re, rt), 499)
+        assert(matches(kv::rows::read(re, rt, 250), kv::Read::Absent))
+        assert_eq(value(kv::rows::read(re, rt, 500)), "v500".as_bytes())
         assert_eq(re.len(), 499)
         assert(kv::compact::run(&mut st).is_ok())
-        let mut re2 = kv::open(dir, true).unwrap_or_else(|e| panic(e))
-        let rt2 = super::table_id(&mut re2, "t")
-        assert_eq(kv::rows::count(&mut re2, rt2), 499, "a compacted store rebuilds the same index from its hint")
-        assert_eq(value(kv::rows::read(&mut re2, rt2, 500)), "v500".as_bytes())
-        assert(matches(kv::rows::read(&mut re2, rt2, 250), kv::Read::Absent))
+        let re2 = kv::open(dir, true).unwrap_or_else(|e| panic(e))
+        let rt2 = super::table_id(re2, "t")
+        assert_eq(kv::rows::count(re2, rt2), 499, "a compacted store rebuilds the same index from its hint")
+        assert_eq(value(kv::rows::read(re2, rt2, 500)), "v500".as_bytes())
+        assert(matches(kv::rows::read(re2, rt2, 250), kv::Read::Absent))
     }
 
     #[test]
@@ -733,13 +733,13 @@ mod tests {
         assert(!kv::rows::remove(&mut st, tid, 0).unwrap_or(true), "a rowid below one is absent")
         assert(!kv::rows::remove(&mut st, tid, 99).unwrap_or(true), "a row that was never there")
         // Reads of what is not there answer nothing rather than failing.
-        assert(matches(kv::rows::read(&mut st, tid, 1), kv::Read::Absent))
-        assert(matches(kv::rows::read(&mut st, -1, 1), kv::Read::Absent))
-        assert(!kv::rows::holds(&mut st, tid, 1))
-        assert(!kv::rows::holds(&mut st, -1, 1))
-        assert_eq(kv::rows::count(&mut st, -1), 0)
+        assert(matches(kv::rows::read(st, tid, 1), kv::Read::Absent))
+        assert(matches(kv::rows::read(st, -1, 1), kv::Read::Absent))
+        assert(!kv::rows::holds(st, tid, 1))
+        assert(!kv::rows::holds(st, -1, 1))
+        assert_eq(kv::rows::count(st, -1), 0)
         assert_eq(kv::rows::last_id(&mut st, -1), 0)
-        assert_eq(super::table_id(&mut st, "nope"), -1, "a table nothing has named")
+        assert_eq(super::table_id(st, "nope"), -1, "a table nothing has named")
     }
 
     // Flips a byte of the first occurrence of `needle` in the file, which for a
@@ -785,8 +785,8 @@ mod tests {
 
         assert(st.close().is_ok(), "the writer before a restart gives the folder up")
         let mut after = opened(dir)
-        let rt = super::table_id(&mut after, "t")
-        match kv::rows::read(&mut after, rt, 1) {
+        let rt = super::table_id(after, "t")
+        match kv::rows::read(after, rt, 1) {
             kv::Read::Fault(e) => assert(e.contains("checksum mismatch"), "got: " + e)
             kv::Read::Value(_) => assert(false, "a corrupted row must not read as a row")
             kv::Read::Absent => assert(false, "a corrupted row is not an absent one")
@@ -796,7 +796,7 @@ mod tests {
             kv::Read::Value(_) => assert(false, "the keyed path reports it too")
             kv::Read::Absent => assert(false, "the keyed path does not call it absent")
         }
-        assert_eq(value(kv::rows::read(&mut after, rt, 2))
+        assert_eq(value(kv::rows::read(after, rt, 2))
             "wwwwwwww".as_bytes(), "the row beside it still reads")
     }
 }

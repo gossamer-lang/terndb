@@ -1,17 +1,49 @@
-use {std::encoding::binary, crate::engine, crate::codec}
+use {std::encoding::binary, crate::engine, crate::codec, crate::sql}
 
 // A table's columns: the record its definition is stored as, the narrowing of a
 // literal to a column's declared type, and the ordering every comparison and
 // sort is answered from.
 //
 //   schema record: [namelen u16][name][ncols u16][per column: namelen u16][name][tag u8]
+//                  [constraints]
+//
+// The primary key column's tag carries KEY_FLAG. Column tags stay below it, so
+// a table written before keys existed reads as one without a key.
+//
+// The constraints are written only for a table that declares one, so a table
+// without any reads and writes as it did before they existed:
+//
+//   [CONSTRAINTS u8][per column: flags u8, then for HAS_REF:
+//                    [namelen u16][table][namelen u16][column][on_delete u8]]
+
+const KEY_FLAG: u8 = 0x80
+const CONSTRAINTS: u8 = 1
+const REQUIRED: u8 = 1
+const HAS_REF: u8 = 2
+
+// Whether `def` declares a NOT NULL column or a reference.
+fn constrained(def: engine::TableDef) -> bool {
+    def.required.any(|r| r) || def.refs.any(|r| r.table != "")
+}
 
 pub(package) fn encode(def: engine::TableDef) -> Vec<u8> {
     let mut out = put_name(#[], def.name)
     out.extend(binary::put_u16_le(#[], def.cols.len()))
     for i in 0..def.cols.len() {
         out = put_name(out, def.cols[i])
-        out.push(def.tags[i])
+        out.push(if i == def.key { def.tags[i] | KEY_FLAG } else { def.tags[i] })
+    }
+    if constrained(def) {
+        out.push(CONSTRAINTS)
+        for i in 0..def.cols.len() {
+            let r = def.ref_of(i)
+            out.push((if def.requires(i) { REQUIRED } else { 0u8 }) | (if r.table != "" { HAS_REF } else { 0u8 }))
+            if r.table != "" {
+                out = put_name(out, r.table)
+                out = put_name(out, r.col)
+                out.push(r.on_delete)
+            }
+        }
     }
     out
 }
@@ -53,12 +85,36 @@ pub(package) fn decode(buf: Vec<u8>) -> Result<engine::TableDef, String> {
         p = next
         if p >= buf.len() { return Err("schema: truncated column type") }
         def.cols.push(col)
-        def.tags.push(buf[p])
+        if buf[p] & KEY_FLAG != 0 {
+            def.key = i
+            def.tags.push(buf[p] & !KEY_FLAG)
+        } else {
+            def.tags.push(buf[p])
+        }
         p += 1
         i += 1
     }
     if def.name == "" { return Err("schema: empty table name") }
     if def.cols.len() == 0 { return Err("schema: no columns") }
+    if p < buf.len() {
+        if buf[p] != CONSTRAINTS { return Err("schema: unknown section " + buf[p].to_string()) }
+        p += 1
+        for _ in 0..ncols {
+            if p >= buf.len() { return Err("schema: truncated constraints") }
+            let flags = buf[p]
+            p += 1
+            def.required.push(flags & REQUIRED != 0)
+            if flags & HAS_REF != 0 {
+                let table, after_table = take_name(buf, p)?
+                let col, after_col = take_name(buf, after_table)?
+                if after_col >= buf.len() { return Err("schema: truncated reference") }
+                def.refs.push(sql::Ref { table, col, on_delete: buf[after_col] })
+                p = after_col + 1
+            } else {
+                def.refs.push(sql::Ref {})
+            }
+        }
+    }
     Ok(def)
 }
 
@@ -103,6 +159,13 @@ pub(package) fn encode_row(vals: Vec<codec::Value>) -> Vec<u8> {
     let mut out: Vec<u8> = #[]
     for v in vals { codec::encode_into(&mut out, v) }
     out
+}
+
+/// Whether `col` names the row id in `def`: `rowid`, or the column declared
+/// `INT64 PRIMARY KEY`.
+pub(package) fn names_rowid(def: &mut engine::TableDef, col: String) -> bool {
+    let want = col.to_lowercase()
+    want == ROWID || (def.key >= 0 && def.cols[def.key].to_lowercase() == want)
 }
 
 pub(package) fn col_index(def: &mut engine::TableDef, col: String) -> Result<i64, String> {

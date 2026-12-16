@@ -18,7 +18,7 @@ Add it as a dependency in `project.toml`:
 
 ```toml
 [dependencies]
-"terndb.db/terndb" = { path = "path/to/terndb" }
+"terndb.db/terndb" = { git = "https://github.com/gossamer-lang/terndb", tag = "v0.5.0" }
 ```
 
 ```gossamer
@@ -57,12 +57,12 @@ db.execute("INSERT INTO users VALUES (?, ?, ?, ?)", [
 let id = db.last_insert_id()
 ```
 
-Every connection a program opens to one folder shares the folder's engine. A
-transaction (`db.begin()`) keeps every other connection's statements out until
-it commits, so its statements run with nothing between them. Each statement
-still completes as it runs: `rollback` cannot undo one, and answers an error
-saying how many stayed written. A `DATETIME` comes back as RFC 3339 text, and a
-binary value is refused, since terndb has no binary column type.
+All connections a program opens to one folder share one engine. A
+transaction (`db.begin()`) blocks other connections until it ends. Each
+statement in it sees the earlier ones; `commit` makes them all durable
+together, and `rollback`, or a crash before the commit, undoes all of them. A
+`DATETIME` comes back as RFC 3339 text. Binary values are refused, since
+terndb has no binary column type.
 
 ## Use it from a terminal
 
@@ -77,22 +77,29 @@ terndb bench <dir> [keys] [size]         # measure read speed (use an empty fold
 ## What SQL it understands
 
 - `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`
-- `CREATE UNIQUE INDEX ON t (a, b)` and `DROP UNIQUE INDEX`: no two rows hold
-  the same values in those columns (a NULL is held to nothing)
-- `ALTER TABLE t ADD COLUMN c TYPE` (NULL in the rows already there) and
+- `CREATE TABLE t (id INT64 PRIMARY KEY, ...)`: `id` is the row id. An `INSERT`
+  that leaves it out gets the next id, `SELECT`, `WHERE` and `ORDER BY` read it
+  like any column, and `last_insert_id()` returns it
+- `CREATE UNIQUE INDEX ON t (a, b)` and `DROP UNIQUE INDEX`: no two rows can
+  have the same values in those columns (rows with NULL there are not checked)
+- `NOT NULL` and `REFERENCES p [(col)] [ON DELETE RESTRICT | CASCADE | SET NULL]`
+  on a column: the value refers to a row of `p` by its primary key, or by the
+  given column. Deleting a referenced row is refused (`RESTRICT`), deletes the
+  referring rows too (`CASCADE`), or clears their reference (`SET NULL`)
+- `ALTER TABLE t ADD COLUMN c TYPE` (NULL in existing rows) and
   `ALTER TABLE t DROP COLUMN c`
 - `INSERT`, `UPDATE`, `DELETE`
 - `SELECT` with `*` or named columns, `COUNT(*)`, `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`
 - `COMPACT` to reclaim disk space
 
-`WHERE` compares columns with `=`, `!=`, `<`, `>`, `<=`, `>=`, joined by `AND`.
+`WHERE` compares columns with `=`, `!=`, `<`, `>`, `<=`, `>=`, `LIKE` and
+`ILIKE`, joined by `AND`; comparisons joined by `OR` go in parentheses:
+`WHERE active = true AND (name ILIKE '%ann%' OR email ILIKE '%ann%')`.
 Column types are `TEXT`, `BOOL`, `INT8`, `INT16`, `INT32`, `INT64`, `FLOAT32`,
 `FLOAT64` and `DATETIME`. Common aliases such as `INT`, `FLOAT` and `VARCHAR`
 also work.
 
-Not supported: joins, `OR`, subqueries, or undoing a statement once it has run:
-a transaction through the driver keeps other connections out, but its
-statements complete as they run.
+Not supported: joins and subqueries.
 
 ## Guarantees
 

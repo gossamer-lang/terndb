@@ -1,36 +1,54 @@
-use {crate::engine, crate::codec, crate::kv, crate::sql, super::scan, super::order}
+use {crate::engine, crate::codec, crate::kv, crate::sql, super::scan, super::order, super::refs}
 
 // One statement carried out against the store, from the `Stmt` the parser
 // produced.
 
-pub(package) fn create(eng: &mut engine::Engine, name: String, cols: Vec<(String, u8)>, if_not_exists: bool) -> Result<engine::QueryResult, String> {
+pub(package) fn create(eng: &mut engine::Engine, name: String, cols: Vec<(String, u8)>, if_not_exists: bool, key: i64, required: Vec<bool>, refs: Vec<sql::Ref>) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
     if eng.tables.contains(name) {
         if if_not_exists { return Ok(engine::empty_result()) }
         return Err("table already exists: " + name)
     }
-    let mut def = engine::TableDef { name, cols: #[], tags: #[] }
+    let mut def = engine::TableDef { name, cols: #[], tags: #[], key }
     for (col, tag) in cols {
         def.cols.push(col)
         def.tags.push(tag)
     }
-    eng.store.put(engine::schema_key(name), schema::encode(def))?
+    if required.any(|r| r) || refs.any(|r| r.table != "") {
+        def.required = required
+        def.refs = refs
+    }
+    refs::check_declared(eng, def)?
+    // Each referring column is indexed with the table, so a delete finds the
+    // rows that refer to it by lookup.
+    let referring = (0..def.refs.len()).filter(|ci| def.refs[ci].table != "" && ci != def.key).collect::<Vec<i64>>()
+    kv::batch::begin(&mut eng.store)?
+    if let Err(e) = eng.store.put(engine::schema_key(name), schema::encode(def)) {
+        return Err(kv::batch::undo(&mut eng.store, e))
+    }
+    for ci in referring {
+        if let Err(e) = eng.store.put(index::declaration_key(name, def.cols[ci]), #[]) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
+    kv::batch::commit(&mut eng.store)?
     eng.tables.insert(name, def)
     // The row index is opened with the table, so every later statement resolves
     // it by lookup: a read that opened one would be writing to a store its
     // fellow readers are reading.
     let _ = kv::rows::open_table(&mut eng.store, name)
     eng.next_rowid.insert(name, 1)
+    for ci in referring { index::attach(eng, name, def.cols[ci], ci)? }
     eng.schema_gen += 1
     Ok(engine::empty_result())
 }
 
 pub(package) fn create_index(eng: &mut engine::Engine, table: String, col: String, if_not_exists: bool) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     let ci = schema::col_index(&mut def, col)?
     let name = def.cols[ci]
-    if index::of(eng, table, name) >= 0 {
+    if index::of(*eng, table, name) >= 0 {
         if if_not_exists { return Ok(engine::empty_result()) }
         return Err("create index: " + table + "." + name + " is already indexed")
     }
@@ -53,14 +71,19 @@ pub(package) fn drop_table(eng: &mut engine::Engine, table: String, if_exists: b
         if if_exists { return Ok(engine::empty_result()) }
         return Err("no such table: " + table)
     }
-    let def = engine::get_def(eng, table)?
-    let tid = kv::rows::table_id(&mut eng.store, table)
+    let def = engine::get_def(*eng, table)?
+    for r in refs::referrers(eng, table) {
+        if r.table != table {
+            return Err(refs::VIOLATION + ": " + r.table + "." + r.col + " refers to " + table + "; drop it first")
+        }
+    }
+    let tid = kv::rows::table_id(eng.store, table)
     let mut ids: Vec<i64> = #[]
     if tid >= 0 {
         let top = kv::rows::last_id(&mut eng.store, tid)
         let mut rid: i64 = 1
         while rid <= top {
-            if kv::rows::holds(&mut eng.store, tid, rid) { ids.push(rid) }
+            if kv::rows::holds(eng.store, tid, rid) { ids.push(rid) }
             rid += 1
         }
     }
@@ -99,10 +122,10 @@ pub(package) fn drop_table(eng: &mut engine::Engine, table: String, if_exists: b
 /// Removes an index declaration, leaving the rows it filed as they are.
 pub(package) fn drop_index(eng: &mut engine::Engine, table: String, col: String, if_exists: bool) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     let ci = schema::col_index(&mut def, col)?
     let name = def.cols[ci]
-    if index::of(eng, table, name) < 0 {
+    if index::of(*eng, table, name) < 0 {
         if if_exists { return Ok(engine::empty_result()) }
         return Err("drop index: " + table + "." + name + " is not indexed")
     }
@@ -118,7 +141,7 @@ pub(package) fn drop_index(eng: &mut engine::Engine, table: String, col: String,
 /// constraint is refused rather than left holding a promise it does not keep.
 pub(package) fn create_unique(eng: &mut engine::Engine, table: String, cols: Vec<String>, if_not_exists: bool) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     let mut names: Vec<String> = #[]
     let mut cis: Vec<i64> = #[]
     for c in cols {
@@ -142,7 +165,7 @@ pub(package) fn create_unique(eng: &mut engine::Engine, table: String, cols: Vec
 /// Removes a unique constraint, leaving the rows as they are.
 pub(package) fn drop_unique(eng: &mut engine::Engine, table: String, cols: Vec<String>, if_exists: bool) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let _ = engine::get_def(eng, table)?
+    let _ = engine::get_def(*eng, table)?
     let ux = unique::of(eng, table, cols)
     if ux < 0 {
         if if_exists { return Ok(engine::empty_result()) }
@@ -162,20 +185,22 @@ fn tracked(eng: &mut engine::Engine, table: String) -> bool {
 }
 
 // Files a row that has just landed under every index and constraint of its table.
-fn filed(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
+pub(package) fn filed(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
     index::row_added(eng, table, rid, vals)
     unique::row_added(eng, table, rid, vals)
+    if eng.in_tx { eng.tx_undo.push(engine::Undo { table, rid, vals, filed: true }) }
 }
 
 // Takes a row about to be replaced or removed out of every index and constraint.
-fn unfiled(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
+pub(package) fn unfiled(eng: &mut engine::Engine, table: String, rid: i64, vals: Vec<codec::Value>) {
     index::row_removed(eng, table, rid, vals)
     unique::row_removed(eng, table, rid, vals)
+    if eng.in_tx { eng.tx_undo.push(engine::Undo { table, rid, vals, filed: false }) }
 }
 
 pub(package) fn insert(eng: &mut engine::Engine, table: String, cols: Vec<String>, rows: Vec<Vec<codec::Value>>) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     // A statement naming its columns supplies those and leaves the rest NULL;
     // the positional form supplies every column in declaration order.
     let mut picks: Vec<i64> = #[]
@@ -186,7 +211,16 @@ pub(package) fn insert(eng: &mut engine::Engine, table: String, cols: Vec<String
     // An indexed table needs the rows themselves once they are written, so they
     // are kept here rather than decoded back out of what was encoded.
     let indexed = tracked(eng, table)
+    let constrained = def.required.any(|r| r) || def.refs.any(|r| r.table != "")
     let mut narrowed: Vec<Vec<codec::Value>> = #[]
+    let mut checked: Vec<(i64, Vec<codec::Value>)> = #[]
+    // Each row's id is decided with its values: a keyed table's row may name
+    // its key, which is its row id; any other row takes the next id the table
+    // gives out.
+    let first_rid = eng.next_rowid.get(table).unwrap_or(1)
+    let tid = kv::rows::table_id(eng.store, table)
+    let mut next = first_rid
+    let mut rids: Vec<i64> = #[]
     for invals in rows {
         let wanted = if picks.len() > 0 { picks.len() } else { def.cols.len() }
         if invals.len() != wanted {
@@ -204,35 +238,51 @@ pub(package) fn insert(eng: &mut engine::Engine, table: String, cols: Vec<String
                 vals.push(schema::coerce(invals[c], def.tags[c], def.cols[c])?)
             }
         }
+        let rid = if def.key >= 0 && vals[def.key].tag != codec::TAG_NIL {
+            let named = vals[def.key].i
+            if named < 1 || named > next {
+                return Err("insert: " + def.cols[def.key] + " is the primary key of " + table +
+                    ", the row id, which runs from 1 to the next one the table gives out (" +
+                    next.to_string() + "); " + named.to_string() + " is outside that")
+            }
+            if rids.contains(named) || kv::rows::holds(eng.store, tid, named) {
+                return Err("insert: primary key " + def.cols[def.key] + " = " + named.to_string() +
+                    " is already a row of " + table)
+            }
+            named
+        } else {
+            next
+        }
+        if rid == next { next += 1 }
+        if def.key >= 0 { vals[def.key] = codec::Value::int(rid) }
+        rids.push(rid)
         encoded.push(schema::encode_row(vals))
         if indexed { narrowed.push(vals) }
+        if constrained { checked.push((rid, vals)) }
     }
+    if constrained { refs::check_rows(eng, def, checked, #[])? }
     unique::check_insert(eng, table, narrowed)?
     // Every row of the statement lands together or not at all.
-    let first_rid = eng.next_rowid.get(table).unwrap_or(1)
-    let mut rid = first_rid
-    let tid = kv::rows::table_id(&mut eng.store, table)
     kv::batch::begin(&mut eng.store)?
-    for bytes in encoded {
-        if let Err(e) = kv::rows::write(&mut eng.store, tid, rid, bytes) {
+    for r in 0..encoded.len() {
+        if let Err(e) = kv::rows::write(&mut eng.store, tid, rids[r], encoded[r]) {
             return Err(kv::batch::undo(&mut eng.store, e))
         }
-        rid += 1
     }
     kv::batch::commit(&mut eng.store)?
-    eng.next_rowid.insert(table, rid)
+    eng.next_rowid.insert(table, next)
     // The indexes follow the commit, so a statement that failed to land leaves
     // them describing the rows that are actually there.
     for r in 0..narrowed.len() {
-        filed(eng, table, first_rid + r, narrowed[r])
+        filed(eng, table, rids[r], narrowed[r])
     }
     let mut res = engine::affected(encoded.len())?
-    if rid > first_rid { res.last_rowid = Some(rid - 1) }
+    res.last_rowid = rids.last()
     Ok(res)
 }
 
 pub(package) fn select(eng: &mut engine::Engine, q: sql::Query) -> Result<engine::QueryResult, String> {
-    let mut def = engine::get_def(eng, q.table)?
+    let mut def = engine::get_def(*eng, q.table)?
     let filter = filter::compile(&mut def, q.conds)?
     // The order is resolved before any row is read, so a statement naming a
     // column the table does not have is refused whatever the table holds.
@@ -246,10 +296,10 @@ pub(package) fn select(eng: &mut engine::Engine, q: sql::Query) -> Result<engine
     if q.count_only {
         // A COUNT answers how many rows match, whatever order they are in.
         let cap = if q.limit < 0 { -1 } else { q.limit + q.offset }
-        let walk = scan::table(eng, &mut def, filter, scan::Want::Count, cap, false, scan::no_top())?
+        let walk = scan::table(*eng, &mut def, filter, scan::Want::Count, cap, false, scan::no_top())?
         return engine::counted(engine::window_count(walk.matched, q.offset, q.limit))
     }
-    let kept = order::rows(eng, &mut def, filter, by, q.order_asc, q.limit, q.offset)?
+    let kept = order::rows(*eng, &mut def, filter, by, q.order_asc, q.limit, q.offset)?
     project(&mut def, q.cols, kept)
 }
 
@@ -262,13 +312,13 @@ fn names_one_row(filter: filter::Filter, has_order: bool, limit: i64) -> bool {
 
 // The one row `rid` names, projected the way the statement asked for it.
 fn by_id(eng: &mut engine::Engine, def: &mut engine::TableDef, cols: Vec<String>, count_only: bool, rid: i64) -> Result<engine::QueryResult, String> {
-    let tid = kv::rows::table_id(&mut eng.store, def.name)
+    let tid = kv::rows::table_id(eng.store, def.name)
     if count_only {
-        return engine::counted(if kv::rows::holds(&mut eng.store, tid, rid) { 1 } else { 0 })
+        return engine::counted(if kv::rows::holds(eng.store, tid, rid) { 1 } else { 0 })
     }
     let mut hit: Vec<engine::Row> = #[]
     if rid >= 1 {
-        match kv::rows::read(&mut eng.store, tid, rid) {
+        match kv::rows::read(eng.store, tid, rid) {
             kv::Read::Value(bytes) => {
                 hit.push(engine::Row { rowid: rid, vals: codec::decode_row(bytes, def.cols.len())? })
             }
@@ -315,29 +365,37 @@ fn project(def: &mut engine::TableDef, cols: Vec<String>, kept: Vec<engine::Row>
 
 pub(package) fn update(eng: &mut engine::Engine, table: String, sets: Vec<(String, codec::Value)>, conds: Vec<sql::Cond>) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     let filter = filter::compile(&mut def, conds)?
     // Each assignment is resolved and narrowed once, not once per row.
     let mut targets: Vec<i64> = #[]
     let mut values: Vec<codec::Value> = #[]
     for (col, val) in sets {
         let ci = schema::col_index(&mut def, col)?
+        if ci == def.key {
+            return Err("update: " + def.cols[ci] + " is the primary key of " + table + ", the row id; a row keeps its key")
+        }
         targets.push(ci)
         values.push(schema::coerce(val, def.tags[ci], def.cols[ci])?)
     }
-    let hits = scan::table(eng, &mut def, filter, scan::Want::Values, -1, false, scan::no_top())?.rows
-    let tid = kv::rows::table_id(&mut eng.store, table)
-    let indexed = tracked(eng, table)
+    let hits = scan::table(*eng, &mut def, filter, scan::Want::Values, -1, false, scan::no_top())?.rows
+    let tid = kv::rows::table_id(eng.store, table)
+    let referred = !refs::referrers(eng, table).is_empty()
+    let indexed = tracked(eng, table) || referred
     let mut writes: Vec<(i64, Vec<u8>)> = #[]
     let mut before: Vec<Vec<codec::Value>> = #[]
     let mut after: Vec<Vec<codec::Value>> = #[]
+    let mut checked: Vec<(i64, Vec<codec::Value>)> = #[]
     for row in hits {
         let mut vals = row.vals
         if indexed { before.push(vals) }
         for i in 0..targets.len() { vals[targets[i]] = values[i] }
         if indexed { after.push(vals) }
+        checked.push((row.rowid, vals))
         writes.push((row.rowid, schema::encode_row(vals)))
     }
+    refs::check_rows(eng, def, checked, targets)?
+    if referred { refs::check_referred_update(eng, table, before, after)? }
     if unique::covers(eng, table) {
         unique::check_update(eng, table, writes.map(|w| w.0), after)?
     }
@@ -360,39 +418,50 @@ pub(package) fn update(eng: &mut engine::Engine, table: String, sets: Vec<(Strin
 
 pub(package) fn delete(eng: &mut engine::Engine, table: String, conds: Vec<sql::Cond>) -> Result<engine::QueryResult, String> {
     engine::read_only_refuses(eng)?
-    let mut def = engine::get_def(eng, table)?
+    let mut def = engine::get_def(*eng, table)?
     let filter = filter::compile(&mut def, conds)?
     // A delete needs the row ids alone, unless an index has to be told which
-    // values are going, in which case it needs the rows as well.
-    let indexed = tracked(eng, table)
-    let want = if indexed { scan::Want::Values } else { scan::Want::Ids }
-    let hits = scan::table(eng, &mut def, filter, want, -1, false, scan::no_top())?.rows
-    let tid = kv::rows::table_id(&mut eng.store, table)
-    let mut ids: Vec<i64> = #[]
-    let mut gone: Vec<Vec<codec::Value>> = #[]
-    for row in hits {
-        ids.push(row.rowid)
-        if indexed { gone.push(row.vals) }
-    }
-    // The highest rowid the table gave out is written down when its row goes,
+    // values are going, or other rows refer to them, in which case it needs
+    // the rows as well.
+    let referred = !refs::referrers(eng, table).is_empty()
+    let want = if tracked(eng, table) || referred { scan::Want::Values } else { scan::Want::Ids }
+    let hits = scan::table(*eng, &mut def, filter, want, -1, false, scan::no_top())?.rows
+    let n = hits.len()
+    let fo = if referred { refs::fallout(eng, table, hits)? } else { refs::Fallout { removed: hits.map(|r| (table, r)), changed: #[] } }
+    // The highest rowid each table gave out is written down when its row goes,
     // since the row's records are all that kept it until a merge drops them.
-    let top = eng.next_rowid.get(table).unwrap_or(1) - 1
+    let mut tops: Vec<String> = #[]
+    for (t, row) in fo.removed {
+        if !tops.contains(t) && eng.next_rowid.get(t).unwrap_or(1) - 1 == row.rowid { tops.push(t) }
+    }
     kv::batch::begin(&mut eng.store)?
-    for rid in ids {
-        if let Err(e) = kv::rows::remove(&mut eng.store, tid, rid) {
+    for (t, row) in fo.removed {
+        if let Err(e) = kv::rows::remove(&mut eng.store, kv::rows::table_id(eng.store, t), row.rowid) {
             return Err(kv::batch::undo(&mut eng.store, e))
         }
     }
-    if top > 0 && ids.contains(top) {
-        if let Err(e) = eng.store.put(engine::seq_key(table), codec::encode(codec::Value::int(top))) {
+    for ch in fo.changed {
+        if let Err(e) = kv::rows::write(&mut eng.store, kv::rows::table_id(eng.store, ch.table), ch.rid, schema::encode_row(ch.after)) {
+            return Err(kv::batch::undo(&mut eng.store, e))
+        }
+    }
+    for t in tops {
+        let top = eng.next_rowid.get(t).unwrap_or(1) - 1
+        if let Err(e) = eng.store.put(engine::seq_key(t), codec::encode(codec::Value::int(top))) {
             return Err(kv::batch::undo(&mut eng.store, e))
         }
     }
     kv::batch::commit(&mut eng.store)?
-    for d in 0..gone.len() {
-        unfiled(eng, table, ids[d], gone[d])
+    for (t, row) in fo.removed {
+        if tracked(eng, t) { unfiled(eng, t, row.rowid, row.vals) }
     }
-    engine::affected(ids.len())
+    for ch in fo.changed {
+        if tracked(eng, ch.table) {
+            unfiled(eng, ch.table, ch.rid, ch.before)
+            filed(eng, ch.table, ch.rid, ch.after)
+        }
+    }
+    engine::affected(n)
 }
 
 #[cfg(test)]
@@ -675,5 +744,91 @@ mod tests {
             "the row beside it still answers")
         assert(after.exec("CREATE INDEX ON t (v)").is_err()
             "and an index over the table is not built around what it cannot read")
+    }
+
+    #[test]
+    fn an_int64_primary_key_is_the_rowid() {
+        let dir = fresh("primary_key")
+        let mut eng = opened(dir)
+        run(&mut eng, "CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT)")
+        match eng.exec("INSERT INTO users (name) VALUES ('a')") {
+            Ok(res) => assert_eq(res.last_rowid, Some(1))
+            Err(e) => assert(false, e)
+        }
+        run(&mut eng, "INSERT INTO users (name) VALUES ('b'), ('c')")
+        assert_eq(rows(&mut eng, "SELECT id, name FROM users ORDER BY id DESC"), #[#["3", "c"], #["2", "b"], #["1", "a"]])
+        assert_eq(rows(&mut eng, "SELECT name FROM users WHERE id = 2"), #[#["b"]])
+        assert_eq(rows(&mut eng, "SELECT name FROM users WHERE id > 1 AND id <= 3 ORDER BY id"), #[#["b"], #["c"]])
+        assert_eq(rows(&mut eng, "SELECT * FROM users WHERE rowid = 3"), #[#["3", "c"]])
+
+        // A row may name the next key, as a restore writing rows in order does;
+        // the table counts on from it.
+        match eng.exec("INSERT INTO users (id, name) VALUES (4, 'd'), (5, 'e')") {
+            Ok(res) => assert_eq(res.last_rowid, Some(5))
+            Err(e) => assert(false, e)
+        }
+        run(&mut eng, "INSERT INTO users (name) VALUES ('f')")
+        run(&mut eng, "INSERT INTO users VALUES (NULL, 'g')")
+        assert_eq(rows(&mut eng, "SELECT id, name FROM users WHERE id >= 5 ORDER BY id"), #[#["5", "e"], #["6", "f"], #["7", "g"]])
+
+        // Row ids are dense, so a key past the next one is refused, as is a key
+        // a row holds, one named twice, and one that is not positive.
+        match eng.exec("INSERT INTO users (id, name) VALUES (100, 'far')") {
+            Ok(_) => assert(false, "a key past the next one must be refused")
+            Err(e) => assert(e.contains("primary key") && e.contains("8"), e)
+        }
+        match eng.exec("INSERT INTO users (id, name) VALUES (2, 'again')") {
+            Ok(_) => assert(false, "a taken key must be refused")
+            Err(e) => assert(e.contains("primary key"), e)
+        }
+        match eng.exec("INSERT INTO users (id, name) VALUES (8, 'x'), (8, 'y')") {
+            Ok(_) => assert(false, "one key twice in a statement must be refused")
+            Err(e) => assert(e.contains("primary key"), e)
+        }
+        assert(eng.exec("INSERT INTO users (id, name) VALUES (0, 'zero')").is_err(), "a key is a positive number")
+        match eng.exec("UPDATE users SET id = 50 WHERE id = 1") {
+            Ok(_) => assert(false, "an update must not move a row's key")
+            Err(e) => assert(e.contains("primary key"), e)
+        }
+        run(&mut eng, "UPDATE users SET name = 'A' WHERE id = 1")
+        assert_eq(rows(&mut eng, "SELECT COUNT(*) FROM users"), #[#["7"]])
+
+        // A deleted row's key is not given out again, across a restart; naming
+        // it puts a row back under it.
+        run(&mut eng, "DELETE FROM users WHERE id = 7")
+        run(&mut eng, "DELETE FROM users WHERE id = 2")
+        assert(eng.close().is_ok(), "the writer before a restart gives the folder up")
+        let mut again = opened(dir)
+        run(&mut again, "INSERT INTO users (name) VALUES ('h')")
+        run(&mut again, "INSERT INTO users (id, name) VALUES (2, 'b2')")
+        assert_eq(rows(&mut again, "SELECT id, name FROM users ORDER BY id")
+            #[#["1", "A"], #["2", "b2"], #["3", "c"], #["4", "d"], #["5", "e"], #["6", "f"], #["8", "h"]])
+    }
+
+    #[test]
+    fn a_table_has_at_most_one_primary_key_and_it_is_int64() {
+        let mut eng = opened(fresh("primary_key_shapes"))
+        assert(eng.exec("CREATE TABLE a (id INT64 PRIMARY KEY, other INT64 PRIMARY KEY)").is_err())
+        assert(eng.exec("CREATE TABLE b (id TEXT PRIMARY KEY)").is_err())
+        assert(eng.exec("CREATE TABLE c (id INT32 PRIMARY KEY)").is_err())
+        run(&mut eng, "CREATE TABLE d (name TEXT, id BIGINT PRIMARY KEY)")
+        run(&mut eng, "INSERT INTO d (name) VALUES ('n')")
+        assert_eq(rows(&mut eng, "SELECT * FROM d"), #[#["n", "1"]])
+    }
+
+    #[test]
+    fn altering_a_keyed_table_keeps_its_key() {
+        let mut eng = opened(fresh("primary_key_alter"))
+        run(&mut eng, "CREATE TABLE t (a TEXT, id INT64 PRIMARY KEY, b TEXT)")
+        run(&mut eng, "INSERT INTO t (a, b) VALUES ('a1', 'b1')")
+        run(&mut eng, "ALTER TABLE t DROP COLUMN a")
+        run(&mut eng, "ALTER TABLE t ADD COLUMN c INT64")
+        run(&mut eng, "INSERT INTO t (b) VALUES ('b2')")
+        assert_eq(rows(&mut eng, "SELECT id, b FROM t WHERE id = 2"), #[#["2", "b2"]])
+        assert_eq(rows(&mut eng, "SELECT b FROM t ORDER BY id DESC"), #[#["b2"], #["b1"]])
+        match eng.exec("ALTER TABLE t DROP COLUMN id") {
+            Ok(_) => assert(false, "the key column must not be dropped")
+            Err(e) => assert(e.contains("primary key"), e)
+        }
     }
 }

@@ -21,6 +21,22 @@ pub struct TableDef {
     pub name: String
     pub cols: Vec<String>
     pub tags: Vec<u8>
+    /// The column declared `INT64 PRIMARY KEY`, which holds the row id, or -1.
+    pub key: i64 = -1
+    /// Whether each column is declared NOT NULL, beside `cols`; empty when
+    /// none is.
+    pub required: Vec<bool> = #[]
+    /// What each column refers to, beside `cols`; empty when none does.
+    pub refs: Vec<sql::Ref> = #[]
+}
+
+impl TableDef {
+    /// Whether column `ci` is declared NOT NULL.
+    pub fn requires(&self, ci: i64) -> bool { ci < self.required.len() && self.required[ci] }
+
+    /// What column `ci` refers to; its `table` is empty when it refers to
+    /// nothing.
+    pub fn ref_of(&self, ci: i64) -> sql::Ref { if ci < self.refs.len() { self.refs[ci] } else { sql::Ref {} } }
 }
 
 /// One row: its identity in the store and its column values.
@@ -61,6 +77,26 @@ pub struct Engine {
     /// Counts the statements that changed the catalogue: a table, a column, an
     /// index, or a unique constraint. A plan made under an older count re-plans.
     pub schema_gen: i64 = 0
+    /// Whether a transaction is open. Its statements apply as they run, and
+    /// only `commit` makes them durable; `rollback` takes them all back.
+    pub in_tx: bool = false
+    /// The rows the open transaction filed under or took out of the indexes
+    /// and constraints, in order, which a rollback reverses.
+    pub(package) tx_undo: Vec<Undo> = #[]
+    /// The row ids each table would give out when the transaction began.
+    tx_next_rowid: Map<String, i64> = {}
+    /// Whether the open transaction changed the catalogue, which a rollback
+    /// then reads again from the store.
+    pub(package) tx_catalogue: bool = false
+}
+
+/// A row the open transaction filed under its table's indexes and
+/// constraints, or took out of them.
+pub(package) struct Undo {
+    pub(package) table: String
+    pub(package) rid: i64
+    pub(package) vals: Vec<codec::Value>
+    pub(package) filed: bool
 }
 
 pub(package) fn row_prefix(table: String) -> String { table + "/r/" }
@@ -85,6 +121,17 @@ pub(package) fn row_shaped(key: String, prefix: String) -> bool {
 /// Opens the database in `dir` and loads its table catalogue.
 pub fn open(dir: String, read_only: bool = false) -> Result<Engine, String> {
     let mut eng = Engine { store: kv::open(dir, read_only)?, tables: {}, next_rowid: {}, indexes: #[] }
+    load(&mut eng)?
+    Ok(eng)
+}
+
+// Reads the table catalogue from the store: the tables, the row ids they give
+// out, and their indexes and constraints, which are built from the rows.
+fn load(eng: &mut Engine) -> Result<(), String> {
+    eng.tables = {}
+    eng.next_rowid = {}
+    eng.indexes = #[]
+    eng.uniques = #[]
     for pair in kv::scan::pairs(&mut eng.store, "schema/")? {
         if row_shaped(pair.key, "schema/") { continue }
         match schema::decode(pair.val) {
@@ -115,15 +162,15 @@ pub fn open(dir: String, read_only: bool = false) -> Result<Engine, String> {
         if row_shaped(pair.key, "index/") { continue }
         let table, col = index::split_key(pair.key)
         if table == "" { return Err("open: " + pair.key + " is not an index declaration") }
-        let mut def = get_def(&mut eng, table)?
+        let mut def = get_def(*eng, table)?
         let ci = schema::col_index(&mut def, col)?
-        index::attach(&mut eng, table, def.cols[ci], ci)?
+        index::attach(eng, table, def.cols[ci], ci)?
     }
     for pair in kv::scan::pairs(&mut eng.store, "unique/")? {
         if row_shaped(pair.key, "unique/") { continue }
         let table, names = unique::split_key(pair.key)
         if table == "" { return Err("open: " + pair.key + " is not a unique declaration") }
-        let mut def = get_def(&mut eng, table)?
+        let mut def = get_def(*eng, table)?
         let mut cols: Vec<String> = #[]
         let mut cis: Vec<i64> = #[]
         for n in names {
@@ -131,13 +178,26 @@ pub fn open(dir: String, read_only: bool = false) -> Result<Engine, String> {
             cols.push(def.cols[ci])
             cis.push(ci)
         }
-        unique::attach(&mut eng, table, cols, cis).map_err(|e| "open: " + e)?
+        unique::attach(eng, table, cols, cis).map_err(|e| "open: " + e)?
     }
-    Ok(eng)
+    Ok(())
 }
 
 /// The statements a caller runs, and what the engine says about itself.
 impl Engine {
+    /// The plan of the SELECT `src`, made from the catalogue as it stands. It
+    /// reads the engine where it lies and writes nothing, so plans are made
+    /// while other reads run.
+    pub fn plan(&self, src: String) -> Result<plan::Prepared, String> {
+        plan::prepare(*self, src)
+    }
+
+    /// Runs the prepared SELECT `p` with `args`. Like [`Self::plan`] it only
+    /// reads the engine, and `p` is the caller's own.
+    pub fn run_plan(&self, p: &mut plan::Prepared, args: Vec<codec::Value>) -> Result<QueryResult, String> {
+        p.run(*self, args)
+    }
+
     /// Parses and runs one statement.
     ///
     /// The parse is the larger part of a small statement's cost, so a read served
@@ -154,20 +214,45 @@ impl Engine {
     /// the way to put one in a statement without building the statement around it.
     pub fn exec_args(&mut self, src: String, args: Vec<codec::Value>) -> Result<QueryResult, String> {
         match bind::stmt(sql::parser::parse(src)?, args)? {
-            sql::Stmt::Create { name, cols, if_not_exists } => return stmt::create(self, name, cols, if_not_exists)
-            sql::Stmt::CreateIndex { table, col, if_not_exists } => return stmt::create_index(self, table, col, if_not_exists)
-            sql::Stmt::Drop { table, if_exists } => return stmt::drop_table(self, table, if_exists)
-            sql::Stmt::DropIndex { table, col, if_exists } => return stmt::drop_index(self, table, col, if_exists)
-            sql::Stmt::CreateUnique { table, cols, if_not_exists } => return stmt::create_unique(self, table, cols, if_not_exists)
-            sql::Stmt::DropUnique { table, cols, if_exists } => return stmt::drop_unique(self, table, cols, if_exists)
-            sql::Stmt::AddColumn { table, col, tag, if_not_exists } => return alter::add_column(self, table, col, tag, if_not_exists)
-            sql::Stmt::DropColumn { table, col, if_exists } => return alter::drop_column(self, table, col, if_exists)
+            sql::Stmt::Create { name, cols, if_not_exists, key, required, refs } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return stmt::create(self, name, cols, if_not_exists, key, required, refs)
+            }
+            sql::Stmt::CreateIndex { table, col, if_not_exists } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return stmt::create_index(self, table, col, if_not_exists)
+            }
+            sql::Stmt::Drop { table, if_exists } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return stmt::drop_table(self, table, if_exists)
+            }
+            sql::Stmt::DropIndex { table, col, if_exists } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return stmt::drop_index(self, table, col, if_exists)
+            }
+            sql::Stmt::CreateUnique { table, cols, if_not_exists } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return stmt::create_unique(self, table, cols, if_not_exists)
+            }
+            sql::Stmt::DropUnique { table, cols, if_exists } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return stmt::drop_unique(self, table, cols, if_exists)
+            }
+            sql::Stmt::AddColumn { table, col, tag, if_not_exists, required, refs } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return alter::add_column(self, table, col, tag, if_not_exists, required, refs)
+            }
+            sql::Stmt::DropColumn { table, col, if_exists } => {
+                if self.in_tx { self.tx_catalogue = true }
+                return alter::drop_column(self, table, col, if_exists)
+            }
             sql::Stmt::Insert { table, cols, rows } => return stmt::insert(self, table, cols, rows)
             sql::Stmt::Select(q) => return stmt::select(self, q)
             sql::Stmt::Update { table, sets, conds } => return stmt::update(self, table, sets, conds)
             sql::Stmt::Delete { table, conds } => return stmt::delete(self, table, conds)
             sql::Stmt::Compact => {
                 read_only_refuses(self)?
+                if self.in_tx { return Err("COMPACT runs outside a transaction") }
                 kv::compact::run(&mut self.store)?
                 return Ok(empty_result())
             }
@@ -191,9 +276,80 @@ impl Engine {
     /// Makes every completed write durable.
     pub fn sync(&mut self) -> Result<(), String> { self.store.sync() }
 
+    /// Opens a transaction: the statements until `commit` land together, or,
+    /// after `rollback` or a crash, none of them does. Each statement still
+    /// sees the ones before it.
+    pub fn begin(&mut self) -> Result<(), String> {
+        read_only_refuses(self)?
+        if self.in_tx { return Err("a transaction is already open") }
+        kv::batch::begin_tx(&mut self.store)?
+        self.in_tx = true
+        self.tx_undo = #[]
+        self.tx_next_rowid = self.next_rowid
+        self.tx_catalogue = false
+        Ok(())
+    }
+
+    /// Makes the open transaction's statements durable together. A commit that
+    /// cannot be made durable is rolled back.
+    pub fn commit(&mut self) -> Result<(), String> {
+        if !self.in_tx { return Err("no transaction is open") }
+        if let Err(e) = kv::batch::commit_tx(&mut self.store) {
+            return Err(match self.take_back() {
+                Ok(()) => e
+                Err(re) => e + "; " + re
+            })
+        }
+        self.in_tx = false
+        self.tx_undo = #[]
+        Ok(())
+    }
+
+    /// Takes back every statement of the open transaction.
+    pub fn rollback(&mut self) -> Result<(), String> {
+        if !self.in_tx { return Err("no transaction is open") }
+        let rewound = kv::batch::rollback_tx(&mut self.store)
+        let restored = self.take_back()
+        rewound?
+        restored
+    }
+
+    // Puts the catalogue, the indexes and the constraints back as they were
+    // when the transaction began; the store has already been rewound.
+    fn take_back(&mut self) -> Result<(), String> {
+        self.in_tx = false
+        let undo = self.tx_undo
+        self.tx_undo = #[]
+        self.schema_gen += 1
+        if self.tx_catalogue {
+            self.tx_catalogue = false
+            return load(self)
+        }
+        let mut i = undo.len()
+        while i > 0 {
+            i -= 1
+            let u = undo[i]
+            if u.filed {
+                index::row_removed(self, u.table, u.rid, u.vals)
+                unique::row_removed(self, u.table, u.rid, u.vals)
+            } else {
+                index::row_added(self, u.table, u.rid, u.vals)
+                unique::row_added(self, u.table, u.rid, u.vals)
+            }
+        }
+        self.next_rowid = self.tx_next_rowid
+        Ok(())
+    }
+
     /// Makes every completed write durable and gives up the directory, so another
-    /// writer may open it. A closed engine refuses writes.
-    pub fn close(&mut self) -> Result<(), String> { self.store.close() }
+    /// writer may open it; a transaction still open is rolled back. A closed
+    /// engine refuses writes.
+    pub fn close(&mut self) -> Result<(), String> {
+        let rolled = if self.in_tx { self.rollback() } else { Ok(()) }
+        let closed = self.store.close()
+        rolled?
+        closed
+    }
 
     /// Sets whether a statement is flushed to the platter before it reports success.
     ///
@@ -253,7 +409,7 @@ pub(package) fn window_count(matched: i64, offset: i64, limit: i64) -> i64 {
 // The catalogue is reached through the engine rather than a copy of it: an
 // engine holds the store's whole index, so a by-value read would copy every
 // key on the way to one table definition.
-pub(package) fn get_def(eng: &mut Engine, table: String) -> Result<TableDef, String> {
+pub(package) fn get_def(eng: Engine, table: String) -> Result<TableDef, String> {
     match eng.tables.get(table) {
         Some(d) => Ok(d)
         None => Err("no such table: " + table)
@@ -633,4 +789,71 @@ mod tests {
         assert_eq(bang, #[#["1"], #["3"]])
         assert_eq(rows(&mut eng, "SELECT a FROM t WHERE a <> 2 ORDER BY a"), bang)
     }
+
+    #[test]
+    fn a_rollback_takes_back_rows_indexes_constraints_and_ids() {
+        let dir = fresh("tx_rollback")
+        let mut eng = opened(dir)
+        assert_eq(run(&mut eng, "CREATE TABLE t (id INT64 PRIMARY KEY, code TEXT, n INT64)"), 0)
+        run(&mut eng, "CREATE UNIQUE INDEX ON t (code)")
+        run(&mut eng, "CREATE INDEX ON t (n)")
+        run(&mut eng, "INSERT INTO t (code, n) VALUES ('a', 1), ('b', 2)")
+        assert(eng.begin().is_ok())
+        run(&mut eng, "INSERT INTO t (code, n) VALUES ('c', 3)")
+        run(&mut eng, "UPDATE t SET n = 9 WHERE code = 'a'")
+        run(&mut eng, "DELETE FROM t WHERE code = 'b'")
+        assert_eq(rows(&mut eng, "SELECT code FROM t WHERE n = 9"), #[#["a"]], "a later statement sees an earlier one")
+        assert(eng.exec("INSERT INTO t (code, n) VALUES ('c', 4)").is_err(), "the constraint holds inside")
+        assert_eq(run(&mut eng, "SELECT * FROM t"), 2, "a refused statement leaves the ones before it")
+        assert(eng.rollback().is_ok())
+        assert_eq(rows(&mut eng, "SELECT code, n FROM t ORDER BY id"), #[#["a", "1"], #["b", "2"]])
+        assert_eq(run(&mut eng, "SELECT * FROM t WHERE n = 9"), 0, "the index is back")
+        assert_eq(run(&mut eng, "SELECT * FROM t WHERE n = 2"), 1)
+        assert_eq(run(&mut eng, "INSERT INTO t (code, n) VALUES ('c', 5)"), 1, "the constraint forgot the rolled back row")
+        assert_eq(rows(&mut eng, "SELECT id FROM t WHERE code = 'c'"), #[#["3"]], "the row id is given out again")
+        assert(eng.exec("INSERT INTO t (code, n) VALUES ('b', 0)").is_err(), "and remembers the restored one")
+        assert(eng.close().is_ok())
+        let mut again = opened(dir)
+        assert_eq(rows(&mut again, "SELECT code, n FROM t ORDER BY id"), #[#["a", "1"], #["b", "2"], #["c", "5"]])
+    }
+
+    #[test]
+    fn a_commit_lands_every_statement() {
+        let dir = fresh("tx_commit")
+        let mut eng = opened(dir)
+        run(&mut eng, "CREATE TABLE t (v TEXT)")
+        assert(eng.begin().is_ok())
+        run(&mut eng, "INSERT INTO t VALUES ('one')")
+        run(&mut eng, "INSERT INTO t VALUES ('two')")
+        assert(eng.commit().is_ok())
+        assert(eng.begin().is_ok())
+        run(&mut eng, "INSERT INTO t VALUES ('three')")
+        assert(eng.close().is_ok(), "a close rolls back what is still open")
+        let mut again = opened(dir)
+        assert_eq(rows(&mut again, "SELECT v FROM t ORDER BY v"), #[#["one"], #["two"]])
+    }
+
+    #[test]
+    fn a_rollback_takes_back_tables_and_columns() {
+        let dir = fresh("tx_catalogue")
+        let mut eng = opened(dir)
+        run(&mut eng, "CREATE TABLE kept (v TEXT)")
+        run(&mut eng, "INSERT INTO kept VALUES ('x')")
+        assert(eng.begin().is_ok())
+        run(&mut eng, "CREATE TABLE made (v TEXT)")
+        run(&mut eng, "INSERT INTO made VALUES ('y')")
+        run(&mut eng, "ALTER TABLE kept ADD COLUMN w INT64")
+        run(&mut eng, "CREATE INDEX ON kept (v)")
+        run(&mut eng, "UPDATE kept SET w = 1")
+        assert(eng.rollback().is_ok())
+        assert_eq(eng.table_names(), #["kept"])
+        assert_eq(rows(&mut eng, "SELECT * FROM kept"), #[#["x"]])
+        assert(engine_has_no_index(eng))
+        run(&mut eng, "CREATE TABLE made (v INT64)")
+        assert(eng.close().is_ok())
+        let mut again = opened(dir)
+        assert_eq(again.table_names(), #["kept", "made"])
+    }
+
+    fn engine_has_no_index(eng: super::Engine) -> bool { eng.indexes.is_empty() }
 }

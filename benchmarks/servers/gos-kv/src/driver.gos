@@ -2,7 +2,7 @@ use {
     std::database::sql
     std::errors
     std::fs
-    std::sync::{AtomicI64, MutexCell, Permit, Semaphore}
+    std::sync::{AtomicI64, Mutex, MutexCell, Permit, Semaphore}
     crate::codec
     crate::engine
 }
@@ -13,11 +13,15 @@ use {
 //   let mut db = sql::open("terndb", "path/to/folder")?
 //
 // A folder has one writing process, so every connection a process opens to one
-// folder shares one engine. Statements on it take turns: each holds the
-// folder's single permit while it runs, and a transaction holds the permit
-// from `begin` to `commit` or `rollback`, so the statements inside it run with
-// no other connection's statement between them. A statement completes as it
-// runs; `rollback` cannot undo one, and says so when the transaction wrote.
+// folder shares one engine. Reads run side by side; a write runs alone. Each
+// connection has a gate it holds while it reads, and a write statement holds
+// the folder's single permit and every connection's gate, so it waits for the
+// reads in flight and no read starts until it is done. A transaction holds the
+// permit from `begin` to `commit` or `rollback`, and every gate from its first
+// write, so the statements inside it run with no other connection's statement
+// between them and no other connection reads what it has half written. Its
+// writes are one batch of the engine's: `commit` makes them durable together
+// and `rollback` takes every one of them back.
 
 /// The name the driver registers under, which `sql::open` takes.
 pub const NAME: String = "terndb"
@@ -30,12 +34,15 @@ pub fn register() {
 /// The terndb driver; [`register`] hands it to `std::database::sql`.
 pub struct Driver {}
 
-/// One folder's engine and the permit its statements take turns holding.
+/// One folder's engine, the permit its writes take turns holding, and the gates
+/// of the connections reading it.
 ///
 /// It is shared by every connection and statement on the folder: a write
 /// through one is seen through all of them.
 pub struct Folder {
-    eng: engine::Engine
+    /// The engine, frozen so a read uses it where it lies while a write
+    /// builds the next one. `None` only while a write runs.
+    eng: Option<Frozen<engine::Engine>>
     path: String
     turn: Semaphore
     /// The permit an open transaction holds, and the connection holding it (0
@@ -44,37 +51,70 @@ pub struct Folder {
     holder: AtomicI64
     /// Statements that wrote since the open transaction began.
     tx_writes: i64
-    /// Connections open on the folder.
-    conns: i64
+    /// Whether the open transaction holds every gate, which it takes at its
+    /// first write.
+    tx_gated: bool = false
+    /// Connections open on the folder. Opening and closing change it under
+    /// the folder registry's lock, not the permit a write holds, so it is an
+    /// atomic: a write to the record itself would race the writer's.
+    conns: AtomicI64
+    /// The gate of each connection that has read, by connection id. A
+    /// connection enters its gate here holding the permit, so a writer, which
+    /// holds the permit, sees every gate a read can be holding.
+    gates: MutexCell<Map<i64, Mutex>> = MutexCell::new({})
+    /// Whether nothing writes through the engine, so reads need no gate.
+    read_only: bool
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {}
 }
 
-/// A connection: one user of a folder's shared engine.
-pub struct Conn {
+/// What a connection shares with the statements it prepares: its folder, its
+/// gate, and what it has prepared. Every copy of a connection shares it, so a
+/// connection a pool hands out again still holds its plans.
+pub struct Link {
     id: i64
     folder: Folder
+    gate: Mutex = Mutex::new()
+    /// Whether the gate is entered in the folder's gates.
+    gated: bool = false
+    /// The statements prepared, by their text: the index of a SELECT's plan,
+    /// or -1 for a statement with none.
+    prepared: Map<String, i64> = {}
+    /// The SELECTs' plans, which run where they lie.
+    plans: Vec<engine::plan::Prepared> = #[]
 }
 
-/// A statement, parsed when it was prepared.
+impl Drop for Link {
+    fn drop(&mut self) {}
+}
+
+/// A connection: one user of a folder's shared engine.
+pub struct Conn {
+    link: Link
+}
+
+/// A statement, parsed when it was prepared; a SELECT names its plan in the
+/// connection's plans.
 pub struct Stmt {
-    conn: i64
-    folder: Folder
+    link: Link
     src: String
-    is_select: bool
-    /// The SELECT's plan once it has run, at most one. It is run where it lies,
-    /// since taking a plan out by value copies every field it carries.
-    plan: Vec<engine::plan::Prepared>
+    plan: i64 = -1
 }
 
 /// The rows a query answered, read out one at a time.
 pub struct Rows {
     cols: Vec<String>
-    rows: Vec<Vec<sql::Value>>
+    /// Every row's values, one row after another, each `cols.len()` long.
+    vals: Vec<sql::Value>
+    /// The next row to answer.
     at: i64
 }
+
+// The most statements a connection keeps prepared. Past it the cache starts
+// over, so text that varies with its values cannot grow it without bound.
+const STMT_CACHE: i64 = 256
 
 static FOLDERS: MutexCell<Map<String, Folder>> = MutexCell::new({})
 static NEXT_CONN: AtomicI64 = AtomicI64::new(1)
@@ -86,25 +126,26 @@ impl sql::Driver for Driver {
 
     fn open(&self, url: String) -> Result<Conn, errors::Error> {
         let key = folder_key(url)?
+        let read_only = key.starts_with(READ_ONLY)
         let mut found: Result<Folder, String> = Err("")
         FOLDERS.update(|mut m| {
             match m.get(key) {
                 Some(f) => {
-                    let mut shared = f
-                    shared.conns += 1
-                    found = Ok(shared)
+                    let _ = f.conns.fetch_add(1)
+                    found = Ok(f)
                 }
                 None => {
-                    match engine::open(key) {
+                    match engine::open(key.strip_prefix(READ_ONLY).unwrap_or(key), read_only) {
                         Ok(eng) => {
                             let f = Folder {
-                                eng
+                                eng: Some(Frozen::new(eng))
                                 path: key
                                 turn: Semaphore::new(1)
                                 held: None
                                 holder: AtomicI64::new(0)
                                 tx_writes: 0
-                                conns: 1
+                                conns: AtomicI64::new(1)
+                                read_only
                             }
                             m.insert(key, f)
                             found = Ok(f)
@@ -116,35 +157,67 @@ impl sql::Driver for Driver {
             m
         })
         match found {
-            Ok(folder) => Ok(Conn { id: NEXT_CONN.fetch_add(1), folder })
+            Ok(folder) => Ok(Conn { link: Link { id: NEXT_CONN.fetch_add(1), folder } })
             Err(e) => Err(errors::new(e))
         }
     }
 
     fn close(&self, conn: Conn) -> Result<(), errors::Error> {
-        let mut c = conn
-        if c.folder.holder.load() == c.id { end_transaction(&mut c.folder) }
+        let mut link = conn.link
+        if link.folder.holder.load() == link.id {
+            let _ = finish(&mut link.folder, false)
+            end_transaction(&mut link.folder)
+        }
+        if link.gated {
+            link.folder.gates.update(|mut g| {
+                let _ = g.remove(link.id)
+                g
+            })
+        }
         let mut last = false
         FOLDERS.update(|mut m| {
-            c.folder.conns -= 1
-            if c.folder.conns == 0 {
-                let _ = m.remove(c.folder.path)
+            if link.folder.conns.fetch_sub(1) == 1 {
+                let _ = m.remove(link.folder.path)
                 last = true
             }
             m
         })
         // The last connection gives the folder up, so another writer may open it.
-        if last { c.folder.eng.close().map_err(|e| errors::new(e))? }
+        if last {
+            let mut eng = take_engine(link.folder).map_err(|e| errors::new(e))?
+            let closed = eng.close()
+            put_engine(link.folder, eng)
+            closed.map_err(|e| errors::new(e))?
+        }
         Ok(())
     }
 
+    // A statement prepared again on its connection starts from the one
+    // prepared before, its parse and plan already made.
     fn prepare(&self, conn: &mut Conn, sql: String) -> Result<Stmt, errors::Error> {
+        if let Some(plan) = conn.link.prepared.get(sql) {
+            return Ok(Stmt { link: conn.link, src: sql, plan })
+        }
         let parsed = crate::sql::parser::parse(sql).map_err(|e| errors::new(e))?
         let is_select = match parsed {
             crate::sql::Stmt::Select(_) => true
             _ => false
         }
-        Ok(Stmt { conn: conn.id, folder: conn.folder, src: sql, is_select, plan: #[] })
+        if conn.link.prepared.len() >= STMT_CACHE {
+            conn.link.prepared.clear()
+            conn.link.plans.clear()
+        }
+        let mut plan = -1
+        if is_select {
+            // Planning reads the catalogue, so it is a read like any other.
+            let made = reading(&mut conn.link, |link| {
+                snapshot(link.folder)?.plan(sql).map_err(|e| errors::new(e))
+            })?
+            conn.link.plans.push(made)
+            plan = conn.link.plans.len() - 1
+        }
+        conn.link.prepared[sql] = plan
+        Ok(Stmt { link: conn.link, src: sql, plan })
     }
 
     fn execute(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
@@ -156,77 +229,188 @@ impl sql::Driver for Driver {
     fn query(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<Rows, errors::Error> {
         let args = bound(params)?
         let res = run(stmt, args)?
-        Ok(Rows { cols: res.cols, rows: res.rows.map(|r| r.vals.map(value_of)), at: 0 })
+        let mut vals: Vec<sql::Value> = Vec::with_capacity(res.rows.len() * res.cols.len())
+        for r in res.rows {
+            for v in r.vals { vals.push(value_of(v)) }
+        }
+        Ok(Rows { cols: res.cols, vals, at: 0 })
     }
 
     fn columns(&self, rows: Rows) -> Vec<String> { rows.cols }
 
     fn next_row(&self, rows: &mut Rows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
-        if rows.at >= rows.rows.len() { return Ok(None) }
+        let width = rows.cols.len()
+        if width == 0 || (rows.at + 1) * width > rows.vals.len() { return Ok(None) }
         rows.at += 1
-        Ok(Some(rows.rows[rows.at - 1]))
+        let start = (rows.at - 1) * width
+        Ok(Some(rows.vals[start..start + width].to_vec()))
     }
 
     fn begin(&self, conn: &mut Conn, _iso: sql::IsolationLevel) -> Result<(), errors::Error> {
-        if conn.folder.holder.load() == conn.id {
+        if conn.link.folder.holder.load() == conn.link.id {
             return Err(errors::new("a transaction is already open on this connection"))
         }
-        let permit = conn.folder.turn.acquire()
-        conn.folder.held = Some(permit)
-        conn.folder.tx_writes = 0
-        conn.folder.holder.store(conn.id)
+        let permit = conn.link.folder.turn.acquire()
+        conn.link.folder.held = Some(permit)
+        conn.link.folder.tx_writes = 0
+        conn.link.folder.holder.store(conn.link.id)
         Ok(())
     }
 
     fn commit(&self, conn: &mut Conn) -> Result<(), errors::Error> {
-        if conn.folder.holder.load() != conn.id {
+        if conn.link.folder.holder.load() != conn.link.id {
             return Err(errors::new("no transaction is open on this connection"))
         }
-        end_transaction(&mut conn.folder)
-        Ok(())
+        let landed = finish(&mut conn.link.folder, true)
+        end_transaction(&mut conn.link.folder)
+        landed.map_err(|e| errors::new(e))
     }
 
     fn rollback(&self, conn: &mut Conn) -> Result<(), errors::Error> {
-        if conn.folder.holder.load() != conn.id {
+        if conn.link.folder.holder.load() != conn.link.id {
             return Err(errors::new("no transaction is open on this connection"))
         }
-        let wrote = conn.folder.tx_writes
-        end_transaction(&mut conn.folder)
-        if wrote > 0 {
-            return Err(errors::new(f"rollback: terndb cannot undo a completed statement; the {wrote} statement(s) this transaction wrote stay written"))
-        }
-        Ok(())
+        let taken = finish(&mut conn.link.folder, false)
+        end_transaction(&mut conn.link.folder)
+        taken.map_err(|e| errors::new(e))
     }
 }
 
-// Ends the open transaction, giving its permit back for the next statement.
+// Commits or rolls back the engine's transaction, which the transaction's
+// first write opened; a transaction that only read has none.
+fn finish(folder: &mut Folder, keep: bool) -> Result<(), String> {
+    if !folder.tx_gated { return Ok(()) }
+    let mut eng = take_engine(*folder)?
+    let out = if !eng.in_tx { Ok(()) } else if keep { eng.commit() } else { eng.rollback() }
+    put_engine(*folder, eng)
+    out
+}
+
+// Ends the open transaction, opening the gates it closed and giving its permit
+// back for the next write.
 fn end_transaction(folder: &mut Folder) {
+    if folder.tx_gated {
+        open_gates(folder.gates.get())
+        folder.tx_gated = false
+    }
     folder.holder.store(0)
     folder.tx_writes = 0
     folder.held = None
 }
 
-// Runs a statement with its folder's permit held: the transaction's, when its
-// connection holds one, or its own for the length of the statement.
-fn run(stmt: &mut Stmt, args: Vec<codec::Value>) -> Result<engine::QueryResult, errors::Error> {
-    let in_tx = stmt.folder.holder.load() == stmt.conn
-    let _turn = if in_tx { None } else { Some(stmt.folder.turn.acquire()) }
-    let res = if stmt.is_select {
-        if stmt.plan.is_empty() {
-            stmt.plan.push(engine::plan::prepare(&mut stmt.folder.eng, stmt.src).map_err(|e| errors::new(e))?)
-        }
-        stmt.plan[0].run(&mut stmt.folder.eng, args)
-    } else {
-        stmt.folder.eng.exec_args(stmt.src, args)
-    }
-    let out = res.map_err(|e| errors::new(e))?
-    if in_tx && !stmt.is_select { stmt.folder.tx_writes += 1 }
-    Ok(out)
+// Closes every gate, so no read is in flight and none starts until they open.
+// The caller holds the permit, so no gate is entered meanwhile. Gates close in
+// connection order, the one order every writer takes them in.
+fn close_gates(gates: Map<i64, Mutex>) {
+    let mut ids = gates.keys().to_vec()
+    ids.sort()
+    for id in ids { gates[id].lock() }
 }
 
+fn open_gates(gates: Map<i64, Mutex>) {
+    for (_, g) in gates { g.unlock() }
+}
+
+// Runs `f` as a read of the link's folder: behind the connection's gate, which
+// the first read enters in the folder's gates while holding the permit.
+fn reading<R>(link: &mut Link, f: Fn(&mut Link) -> Result<R, errors::Error>) -> Result<R, errors::Error> {
+    if link.folder.read_only || link.folder.holder.load() == link.id {
+        return f(link)
+    }
+    if !link.gated {
+        let _turn = link.folder.turn.acquire()
+        let id = link.id
+        let gate = link.gate
+        link.folder.gates.update(|mut g| {
+            g[id] = gate
+            g
+        })
+        link.gated = true
+    }
+    link.gate.lock()
+    defer link.gate.unlock()
+    f(link)
+}
+
+// Runs a statement: a SELECT as a read, anything else as a write, alone on the
+// folder, unless its connection's transaction already holds the permit.
+fn run(stmt: &mut Stmt, args: Vec<codec::Value>) -> Result<engine::QueryResult, errors::Error> {
+    if stmt.plan >= 0 {
+        let plan = stmt.plan
+        return reading(&mut stmt.link, |link| {
+            snapshot(link.folder)?.run_plan(&mut link.plans[plan], args).map_err(|e| errors::new(e))
+        })
+    }
+    let mut folder = stmt.link.folder
+    if folder.holder.load() == stmt.link.id {
+        if !folder.tx_gated {
+            close_gates(folder.gates.get())
+            folder.tx_gated = true
+        }
+        let mut eng = take_engine(folder).map_err(|e| errors::new(e))?
+        let opened = if eng.in_tx { Ok(()) } else { eng.begin() }
+        let out = match opened {
+            Ok(()) => eng.exec_args(stmt.src, args)
+            Err(e) => Err(e)
+        }
+        put_engine(folder, eng)
+        let out = out.map_err(|e| errors::new(e))?
+        folder.tx_writes += 1
+        return Ok(out)
+    }
+    let _turn = folder.turn.acquire()
+    let gates = folder.gates.get()
+    close_gates(gates)
+    defer open_gates(gates)
+    let mut eng = take_engine(folder).map_err(|e| errors::new(e))?
+    let out = eng.exec_args(stmt.src, args)
+    put_engine(folder, eng)
+    out.map_err(|e| errors::new(e))
+}
+
+// The engine a read uses: the folder's current snapshot, which no write
+// changes. A write replaces the snapshot, so a read that holds the old one
+// keeps reading it whole.
+fn snapshot(folder: Folder) -> Result<Frozen<engine::Engine>, errors::Error> {
+    match folder.eng {
+        Some(eng) => Ok(eng)
+        None => Err(errors::new("the folder's engine is being written"))
+    }
+}
+
+// Takes the folder's engine out for a write. The caller holds the permit with
+// every gate closed, so no read holds the current snapshot: once the folder
+// lets go of it, the copy is the only holder of its tables and the write
+// changes them in place. `put_engine` freezes the result as the next snapshot.
+fn take_engine(mut folder: Folder) -> Result<engine::Engine, String> {
+    let current = match folder.eng {
+        Some(eng) => eng
+        None => return Err("the folder's engine is being written")
+    }
+    folder.eng = None
+    Ok(current.get())
+}
+
+// Freezes `eng` as the folder's snapshot.
+fn put_engine(mut folder: Folder, eng: engine::Engine) {
+    folder.eng = Some(Frozen::new(eng))
+}
+
+/// The URL prefix that opens a folder read-only: `ro:data`.
+pub const READ_ONLY: String = "ro:"
+
 // A folder is named by its absolute path, so two spellings of one folder share
-// its engine rather than the second being refused as a second writer.
+// its engine rather than the second being refused as a second writer. A
+// read-only folder keeps its prefix in the key, so it has an engine of its own
+// that takes no write lock, and it must already exist.
 fn folder_key(url: String) -> Result<String, errors::Error> {
+    if let Some(dir) = url.strip_prefix(READ_ONLY) {
+        if dir == "" || !fs::exists(dir) {
+            return Err(errors::new(f"terndb: {dir}: no such folder to open read-only"))
+        }
+        let full = fs::canonicalize(dir).map_err(|e| errors::wrap(e, f"terndb: resolving {dir}"))?
+        return Ok(READ_ONLY + full)
+    }
     if url == "" { return Err(errors::new("terndb: the URL is the folder to open, and it is empty")) }
     if !fs::exists(url) {
         fs::create_dir_all(url).map_err(|e| errors::wrap(e, f"terndb: creating {url}"))?
@@ -354,6 +538,23 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_url_reads_and_refuses_writes() -> Result<(), errors::Error> {
+        let dir = fresh("read_only")
+        let mut w = opened(dir)
+        w.execute("CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT)", [])?
+        w.execute("INSERT INTO t (name) VALUES ('a')", [])?
+        let mut r = opened("ro:" + dir)
+        assert_eq(texts(&mut r, "SELECT name FROM t", "name"), #["a"])
+        let Some(e) = r.execute("INSERT INTO t (name) VALUES ('b')", []).err() else {
+            return Err(errors::new("a read-only connection wrote a row"))
+        }
+        assert(e.to_string().contains("read-only"), f"{e}")
+        assert(sql::open(super::NAME, "ro:" + dir + "/missing").is_err())
+        assert(!fs::exists(dir + "/missing"))
+        Ok(())
+    }
+
+    #[test]
     fn a_prepared_statement_runs_again_and_follows_the_schema() -> Result<(), errors::Error> {
         let mut db = opened(fresh("prepared"))
         db.execute("CREATE TABLE t (a INT32, b TEXT)", [])?
@@ -370,6 +571,31 @@ mod tests {
         assert_eq(again.columns(), #["a", "b", "c"])
         again.close()?
         sel.close()
+        db.close()
+    }
+
+    #[test]
+    fn a_query_text_sent_again_follows_the_schema_and_the_rows() -> Result<(), errors::Error> {
+        let mut db = opened(fresh("query_again"))
+        db.execute("CREATE TABLE t (a INT32, b TEXT)", [])?
+        db.execute("INSERT INTO t VALUES (1, 'one')", [])?
+        let q = "SELECT * FROM t WHERE a = ?"
+        let mut first = db.query(q, [sql::Value::Int(1)])?
+        assert_eq(first.columns(), #["a", "b"])
+        first.close()?
+        db.execute("ALTER TABLE t ADD COLUMN c BOOL", [])?
+        let mut widened = db.query(q, [sql::Value::Int(1)])?
+        assert_eq(widened.columns(), #["a", "b", "c"])
+        widened.close()?
+        db.execute("DROP TABLE t", [])?
+        db.execute("CREATE TABLE t (a INT32, z TEXT)", [])?
+        db.execute("INSERT INTO t VALUES (1, 'zed')", [])?
+        assert_eq(texts(&mut db, "SELECT * FROM t WHERE a = 1", "z"), #["zed"])
+        let mut rebuilt = db.query(q, [sql::Value::Int(1)])?
+        assert_eq(rebuilt.columns(), #["a", "z"])
+        rebuilt.close()?
+        db.execute("DROP TABLE t", [])?
+        assert(db.query(q, [sql::Value::Int(1)]).is_err(), "a table that is gone is an error, not old rows")
         db.close()
     }
 
@@ -402,23 +628,98 @@ mod tests {
     }
 
     #[test]
-    fn a_rollback_says_what_it_could_not_undo() -> Result<(), errors::Error> {
-        let mut db = opened(fresh("tx_rollback"))
+    fn a_read_during_a_transaction_sees_all_of_its_writes_or_none() -> Result<(), errors::Error> {
+        let dir = fresh("tx_read")
+        let mut a = opened(dir)
+        a.execute("CREATE TABLE t (v TEXT)", [])?
+        let mut tx = a.begin()?
+        tx.execute("INSERT INTO t VALUES ('one')")?
+        let mut seen: Vec<String> = #[]
+        cohort {
+            let read = spawn(|| {
+                let mut reader = opened(dir)
+                texts(&mut reader, "SELECT v FROM t ORDER BY v", "v")
+            })
+            tx.execute("INSERT INTO t VALUES ('two')")?
+            tx.commit()?
+            seen = read.join().unwrap_or(#["the read failed"])
+        }?
+        assert_eq(seen, #["one", "two"])
+        a.close()
+    }
+
+    #[test]
+    fn readers_never_see_half_of_a_statement() -> Result<(), errors::Error> {
+        let dir = fresh("readers")
+        let mut w = opened(dir)
+        w.execute("CREATE TABLE t (v INT64)", [])?
+        let mut odd = 0
+        cohort {
+            let mut readers = #[]
+            for _ in 0..4 {
+                readers.push(spawn(|| {
+                    let mut r = opened(dir)
+                    let mut bad = 0
+                    for _ in 0..200 {
+                        let mut rows = r.query("SELECT COUNT(*) FROM t", []).unwrap_or_else(|e| panic(f"{e}"))
+                        let n = match rows.next_row().unwrap_or(None) {
+                            Some(row) => row.get_i64(rows.columns()[0]).unwrap_or(-1)
+                            None => -1
+                        }
+                        if n % 2 != 0 { bad += 1 }
+                    }
+                    bad
+                }))
+            }
+            for i in 0..200 {
+                w.execute("INSERT INTO t VALUES (?), (?)", [sql::Value::Int(i), sql::Value::Int(i)])?
+            }
+            for r in readers { odd += r.join().unwrap_or(1) }
+        }?
+        assert_eq(odd, 0, "a read saw one row of a two-row insert")
+        w.close()
+    }
+
+    #[test]
+    fn a_rollback_takes_back_what_the_transaction_wrote() -> Result<(), errors::Error> {
+        let dir = fresh("tx_rollback")
+        let mut db = opened(dir)
         db.execute("CREATE TABLE t (v TEXT)", [])?
+        db.execute("INSERT INTO t VALUES ('kept')", [])?
         let mut quiet = db.begin()?
-        assert_eq(texts(&mut db, "SELECT v FROM t", "v"), #[])
+        assert_eq(texts(&mut db, "SELECT v FROM t", "v"), #["kept"])
         quiet.rollback()?
         let mut tx = db.begin()?
-        tx.execute("INSERT INTO t VALUES ('kept')")?
-        match tx.rollback() {
-            Ok(()) => assert(false, "a rollback after a write reported success")
-            Err(e) => assert(f"{e}".contains("cannot undo"), f"{e}")
-        }
+        tx.execute("INSERT INTO t VALUES ('dropped')")?
+        tx.execute("UPDATE t SET v = 'changed' WHERE v = 'kept'")?
+        tx.rollback()?
         assert_eq(texts(&mut db, "SELECT v FROM t", "v"), #["kept"])
         // The permit is back: a new transaction begins and commits.
         let mut next = db.begin()?
         next.execute("INSERT INTO t VALUES ('next')")?
         next.commit()?
+        db.close()?
+        let mut again = opened(dir)
+        assert_eq(texts(&mut again, "SELECT v FROM t ORDER BY v", "v"), #["kept", "next"])
+        again.close()
+    }
+
+    #[test]
+    fn a_primary_key_reads_back_as_the_id_an_insert_assigned() -> Result<(), errors::Error> {
+        let mut db = opened(fresh("primary_key"))
+        db.execute("CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT)", [])?
+        db.execute("INSERT INTO users (name) VALUES (?)", [sql::Value::Text("ann")])?
+        assert_eq(db.last_insert_id(), Some(1))
+        db.execute("INSERT INTO users (name) VALUES (?)", [sql::Value::Text("bo")])?
+        let id = db.last_insert_id().unwrap_or(0)
+        let mut rows = db.query("SELECT id, name FROM users WHERE id = ?", [sql::Value::Int(id)])?
+        match rows.next_row()? {
+            Some(row) => {
+                assert_eq(row.get_i64("id")?, 2)
+                assert_eq(row.get_text("name")?, "bo")
+            }
+            None => assert(false, "the row an insert answered the id of is found by it")
+        }
         db.close()
     }
 }

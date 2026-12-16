@@ -103,23 +103,23 @@ fn with_bound_values(db: &mut engine::Engine) -> Result<(), String> {
 fn prepared_once(db: &mut engine::Engine) -> Result<(), String> {
     heading("prepared once: plan::prepare, then plan.run")
 
-    let mut above = engine::plan::prepare(db, "SELECT name, score FROM users WHERE score > ? ORDER BY name")?
+    let mut above = engine::plan::prepare(*db, "SELECT name, score FROM users WHERE score > ? ORDER BY name")?
     for floor in #[1.0, 3.0, 4.0] {
-        let res = above.run(db, #[Value::float(floor)])?
+        let res = above.run(*db, #[Value::float(floor)])?
         println("  score > {:.1}: {}", floor, res.render().join(", "))
     }
 
     // The plan knows its own arity, and a call that does not match it is
     // refused before it reads anything.
     println("  the plan takes {} argument(s)", above.arity)
-    match above.run(db, #[]) {
+    match above.run(*db, #[]) {
         Ok(_) => println("  a call with no arguments was accepted, which it should not be")
         Err(e) => println("  no arguments: {}", e)
     }
 
     // Only a SELECT can be prepared: everything else is planned by the write
     // itself, where the log append and the flush dwarf the parse.
-    match engine::plan::prepare(db, "DELETE FROM users WHERE score < 2.0") {
+    match engine::plan::prepare(*db, "DELETE FROM users WHERE score < 2.0") {
         Ok(_) => println("  a DELETE was prepared, which it should not be")
         Err(e) => println("  preparing a DELETE: {}", e)
     }

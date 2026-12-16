@@ -1,0 +1,367 @@
+use {crate::engine, crate::codec, crate::kv, crate::sql, super::scan}
+
+// NOT NULL columns and references between tables.
+//
+// A column declared `REFERENCES p (c)` holds NULL or a value some row of `p`
+// holds in `c`; without `(c)` it names `p`'s primary key. A write that would
+// break that is refused whole. A delete of a row that others refer to does
+// what each referring column declared: RESTRICT refuses the delete, CASCADE
+// deletes the referring rows too, and SET NULL clears their reference. Each
+// referring column is indexed when it is declared, so finding the rows that
+// refer to one row is a lookup and not a walk.
+
+/// The text a refusal by a reference begins with, so a caller can tell it
+/// from any other failure.
+pub const VIOLATION: String = "foreign key violation"
+
+/// The text a refusal of NULL in a NOT NULL column begins with.
+pub const NULL_VIOLATION: String = "not null violation"
+
+/// One column of a table that refers to another table, or to its own.
+pub(package) struct Referrer {
+    pub(package) table: String
+    pub(package) ci: i64
+    pub(package) col: String
+    pub(package) on_delete: u8
+    /// The referred column of the referred table, or -1 for its row id.
+    pub(package) target: i64
+}
+
+// The column a reference names in `parent`: the one it names, or the primary
+// key, which is the row id (-1).
+fn target_of(parent: engine::TableDef, r: sql::Ref) -> Result<i64, String> {
+    if r.col == "" {
+        if parent.key < 0 {
+            return Err("a reference to " + parent.name + " names no column, and " + parent.name + " has no primary key")
+        }
+        return Ok(-1)
+    }
+    let mut def = parent
+    let ci = schema::col_index(&mut def, r.col)?
+    Ok(if ci == parent.key { -1 } else { ci })
+}
+
+/// Every column of the catalogue that refers to `table`.
+pub(package) fn referrers(eng: &mut engine::Engine, table: String) -> Vec<Referrer> {
+    let mut out: Vec<Referrer> = #[]
+    let Some(parent) = eng.tables.get(table) else { return out }
+    for name in eng.tables.keys() {
+        let def = eng.tables[name]
+        for ci in 0..def.refs.len() {
+            let r = def.refs[ci]
+            if r.table != table { continue }
+            if let Ok(target) = target_of(parent, r) {
+                out.push(Referrer { table: name, ci, col: def.cols[ci], on_delete: r.on_delete, target })
+            }
+        }
+    }
+    out
+}
+
+/// Checks the references `def` declares, for a table about to be created (or
+/// to gain columns): each names a table that exists, or `def` itself, and a
+/// column of it.
+pub(package) fn check_declared(eng: &mut engine::Engine, def: engine::TableDef) -> Result<(), String> {
+    for ci in 0..def.refs.len() {
+        let r = def.refs[ci]
+        if r.table == "" { continue }
+        let parent = if r.table.to_lowercase() == def.name.to_lowercase() {
+            def
+        } else {
+            match eng.tables.get(r.table) {
+                Some(p) => p
+                None => return Err("create: " + def.name + "." + def.cols[ci] + " refers to " + r.table + ", which is no table")
+            }
+        }
+        let target = target_of(parent, r).map_err(|e| "create: " + def.name + "." + def.cols[ci] + ": " + e)?
+        let ttag = if target < 0 { codec::TAG_I64 } else { parent.tags[target] }
+        if !compatible(def.tags[ci], ttag) {
+            return Err("create: " + def.name + "." + def.cols[ci] + " is " + codec::type_name_for_tag(def.tags[ci]) +
+                " but refers to a column of " + codec::type_name_for_tag(ttag))
+        }
+    }
+    Ok(())
+}
+
+fn compatible(a: u8, b: u8) -> bool {
+    a == b || (codec::is_int(a) && codec::is_int(b))
+}
+
+// Whether `parent` holds a row whose column `target` (-1 for the row id)
+// holds `v`.
+fn holds(eng: &mut engine::Engine, parent: engine::TableDef, target: i64, v: codec::Value) -> Result<bool, String> {
+    if target < 0 {
+        let tid = kv::rows::table_id(eng.store, parent.name)
+        return Ok(codec::is_int(v.tag) && kv::rows::holds(eng.store, tid, v.i))
+    }
+    let ux = unique::of(eng, parent.name, #[parent.cols[target]])
+    if ux >= 0 {
+        return Ok(eng.uniques[ux].held.contains(#[index::key_of(v)]))
+    }
+    Ok(matching(eng, parent, target, v, scan::Want::Count)?.matched > 0)
+}
+
+// The rows of `def` whose column `ci` holds `v`.
+fn matching(eng: &mut engine::Engine, def: engine::TableDef, ci: i64, v: codec::Value, want: scan::Want) -> Result<scan::Walk, String> {
+    let mut d = def
+    let f = filter::compile(&mut d, #[sql::Cond { col: def.cols[ci], op: sql::OP_EQ, val: v }])?
+    scan::table(*eng, &mut d, f, want, -1, false, scan::no_top())
+}
+
+/// Checks rows about to be written to `def`'s table: no NULL in a NOT NULL
+/// column, and each reference names a row that is there. `rows` pairs each
+/// row id with its values; `cols` limits the check to the columns a write
+/// sets, or is empty for every column. A reference to the table itself may
+/// name a row of `rows`.
+pub(package) fn check_rows(eng: &mut engine::Engine, def: engine::TableDef, rows: Vec<(i64, Vec<codec::Value>)>, cols: Vec<i64>) -> Result<(), String> {
+    let checked = |ci: i64| cols.is_empty() || cols.contains(ci)
+    for ci in 0..def.required.len() {
+        if !def.required[ci] || ci == def.key || !checked(ci) { continue }
+        for (_, vals) in rows {
+            if vals[ci].tag == codec::TAG_NIL {
+                return Err(NULL_VIOLATION + ": " + def.name + "." + def.cols[ci] + " is NOT NULL")
+            }
+        }
+    }
+    for ci in 0..def.refs.len() {
+        let r = def.refs[ci]
+        if r.table == "" || !checked(ci) { continue }
+        let own = r.table.to_lowercase() == def.name.to_lowercase()
+        let parent = if own { def } else { engine::get_def(*eng, r.table)? }
+        let target = target_of(parent, r)?
+        for (_, vals) in rows {
+            let v = vals[ci]
+            if v.tag == codec::TAG_NIL { continue }
+            if own && rows.any(|(rid, other)| if target < 0 { rid == v.i } else { schema::cmp_vals(other[target], v) == 0 }) {
+                continue
+            }
+            if !holds(eng, parent, target, v)? {
+                return Err(VIOLATION + ": " + def.name + "." + def.cols[ci] + " = " + v.to_string() + " names no row of " + parent.name)
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an update of `table` that changes a value other rows refer to.
+/// `before` and `after` are the rows the update rewrites, in step.
+pub(package) fn check_referred_update(eng: &mut engine::Engine, table: String, before: Vec<Vec<codec::Value>>, after: Vec<Vec<codec::Value>>) -> Result<(), String> {
+    for r in referrers(eng, table) {
+        if r.target < 0 { continue }
+        let child = engine::get_def(*eng, r.table)?
+        for i in 0..before.len() {
+            let old = before[i][r.target]
+            if old.tag == codec::TAG_NIL || schema::cmp_vals(old, after[i][r.target]) == 0 { continue }
+            if matching(eng, child, r.ci, old, scan::Want::Count)?.matched > 0 {
+                return Err(VIOLATION + ": " + r.table + "." + r.col + " refers to " + table + " with " + old.to_string() + ", which the update would change")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A row a delete changes: its table, id, and values before and after.
+pub(package) struct Change {
+    pub(package) table: String
+    pub(package) rid: i64
+    pub(package) before: Vec<codec::Value>
+    pub(package) after: Vec<codec::Value>
+}
+
+/// What deleting some rows comes to once the references to them are followed:
+/// every row removed, by table, and every row whose reference is cleared.
+pub(package) struct Fallout {
+    pub(package) removed: Vec<(String, engine::Row)>
+    pub(package) changed: Vec<Change>
+}
+
+/// Follows the references to `rows` of `table`, which a delete removes,
+/// refusing it when a RESTRICT column still refers to a row it removes.
+pub(package) fn fallout(eng: &mut engine::Engine, table: String, rows: Vec<engine::Row>) -> Result<Fallout, String> {
+    let mut out = Fallout { removed: #[], changed: #[] }
+    let mut gone: Set<String> = #{}
+    for row in rows {
+        gone.insert(table + "/" + row.rowid.to_string())
+        out.removed.push((table, row))
+    }
+    // The refusals are settled at the end, since a row a RESTRICT column keeps
+    // may itself go by another path's CASCADE.
+    let mut restricted: Vec<(String, String)> = #[]
+    let mut at: i64 = 0
+    while at < out.removed.len() {
+        let parent_table, parent = out.removed[at]
+        at += 1
+        let refs = referrers(eng, parent_table)
+        if refs.is_empty() { continue }
+        let pdef = engine::get_def(*eng, parent_table)?
+        for r in refs {
+            let v = if r.target < 0 { codec::Value::int(parent.rowid) } else { parent.vals[r.target] }
+            if v.tag == codec::TAG_NIL { continue }
+            let child = engine::get_def(*eng, r.table)?
+            for c in matching(eng, child, r.ci, v, scan::Want::Values)?.rows {
+                let key = r.table + "/" + c.rowid.to_string()
+                if gone.contains(key) { continue }
+                if r.on_delete == sql::ON_DELETE_CASCADE {
+                    gone.insert(key)
+                    out.removed.push((r.table, c))
+                } else if r.on_delete == sql::ON_DELETE_SET_NULL {
+                    match out.changed.iter().position(|ch| ch.table == r.table && ch.rid == c.rowid) {
+                        Some(i) => out.changed[i].after[r.ci] = codec::Value::nil()
+                        None => {
+                            let mut after = c.vals
+                            after[r.ci] = codec::Value::nil()
+                            out.changed.push(Change { table: r.table, rid: c.rowid, before: c.vals, after })
+                        }
+                    }
+                } else {
+                    restricted.push((key, VIOLATION + ": " + r.table + "." + r.col + " still refers to " + pdef.name + " " + v.to_string()))
+                }
+            }
+        }
+    }
+    for (key, why) in restricted {
+        if !gone.contains(key) { return Err(why) }
+    }
+    out.changed = out.changed.filter(|ch| !gone.contains(ch.table + "/" + ch.rid.to_string()))
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs
+    use crate::engine
+
+    fn fresh(name: String) -> String {
+        let dir = "/tmp/terndb_engine_test/" + name
+        let _ = fs::remove_dir_all(dir)
+        let _ = fs::create_dir_all(dir)
+        dir
+    }
+
+    fn opened(dir: String) -> engine::Engine {
+        engine::open(dir, false).unwrap_or_else(|e| panic("open " + dir + ": " + e))
+    }
+
+    fn run(eng: &mut engine::Engine, src: String) -> i64 {
+        match eng.exec(src) {
+            Ok(res) => res.count
+            Err(e) => panic(src + " -> " + e)
+        }
+    }
+
+    fn refused(eng: &mut engine::Engine, src: String, why: String) {
+        match eng.exec(src) {
+            Ok(_) => assert(false, src + " was not refused")
+            Err(e) => assert(e.contains(why), src + " -> " + e)
+        }
+    }
+
+    fn lines(eng: &mut engine::Engine, src: String) -> Vec<String> {
+        match eng.exec(src) {
+            Ok(mut res) => res.render()
+            Err(e) => panic(src + " -> " + e)
+        }
+    }
+
+    fn blog(eng: &mut engine::Engine) {
+        run(eng, "CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT NOT NULL)")
+        run(eng, "CREATE TABLE posts (id INT64 PRIMARY KEY, author INT64 NOT NULL REFERENCES users ON DELETE CASCADE, title TEXT)")
+        run(eng, "CREATE TABLE comments (id INT64 PRIMARY KEY, post INT64 REFERENCES posts (id) ON DELETE CASCADE, editor INT64 REFERENCES users ON DELETE SET NULL, body TEXT)")
+        run(eng, "CREATE TABLE badges (id INT64 PRIMARY KEY, holder INT64 REFERENCES users, name TEXT)")
+        run(eng, "INSERT INTO users (name) VALUES ('ann'), ('bo')")
+        run(eng, "INSERT INTO posts (author, title) VALUES (1, 'first'), (2, 'second')")
+        let _ = run(eng, "INSERT INTO comments (post, editor, body) VALUES (1, 2, 'a'), (2, 1, 'b'), (2, NULL, 'c')")
+    }
+
+    #[test]
+    fn a_not_null_column_refuses_null() {
+        let mut eng = opened(fresh("refs_not_null"))
+        blog(&mut eng)
+        refused(&mut eng, "INSERT INTO users (name) VALUES (NULL)", super::NULL_VIOLATION)
+        refused(&mut eng, "INSERT INTO users (id) VALUES (3)", super::NULL_VIOLATION)
+        refused(&mut eng, "UPDATE users SET name = NULL WHERE id = 1", super::NULL_VIOLATION)
+        assert_eq(run(&mut eng, "UPDATE users SET name = 'ann b' WHERE id = 1"), 1)
+    }
+
+    #[test]
+    fn a_reference_names_a_row_that_is_there() {
+        let mut eng = opened(fresh("refs_insert"))
+        blog(&mut eng)
+        refused(&mut eng, "INSERT INTO posts (author, title) VALUES (7, 'x')", super::VIOLATION)
+        refused(&mut eng, "UPDATE comments SET post = 9 WHERE id = 1", super::VIOLATION)
+        assert_eq(run(&mut eng, "INSERT INTO comments (post, body) VALUES (NULL, 'loose')"), 1, "NULL refers to nothing")
+        assert_eq(run(&mut eng, "UPDATE comments SET post = 2 WHERE id = 1"), 1)
+        assert(engine::index::of(eng, "comments", "post") >= 0, "a referring column is indexed")
+    }
+
+    #[test]
+    fn a_delete_follows_each_reference_as_declared() {
+        let mut eng = opened(fresh("refs_delete"))
+        blog(&mut eng)
+        run(&mut eng, "INSERT INTO badges (holder, name) VALUES (2, 'gold')")
+        refused(&mut eng, "DELETE FROM users WHERE id = 2", super::VIOLATION)
+        assert_eq(lines(&mut eng, "SELECT COUNT(*) FROM posts"), #["2"], "a refused delete removes nothing")
+        run(&mut eng, "DELETE FROM badges")
+        assert_eq(run(&mut eng, "DELETE FROM users WHERE id = 2"), 1)
+        assert_eq(lines(&mut eng, "SELECT title FROM posts"), #["first"], "CASCADE removes the posts")
+        assert_eq(lines(&mut eng, "SELECT body FROM comments ORDER BY body"), #["a"], "and their comments in turn")
+        assert_eq(lines(&mut eng, "SELECT editor FROM comments"), #["NULL"], "SET NULL clears the reference")
+        assert_eq(run(&mut eng, "DELETE FROM users"), 1)
+        assert_eq(lines(&mut eng, "SELECT COUNT(*) FROM comments"), #["0"])
+    }
+
+    #[test]
+    fn a_table_refers_to_itself_and_to_rows_of_the_same_insert() {
+        let mut eng = opened(fresh("refs_self"))
+        run(&mut eng, "CREATE TABLE nodes (id INT64 PRIMARY KEY, parent INT64 REFERENCES nodes ON DELETE CASCADE, name TEXT)")
+        assert_eq(run(&mut eng, "INSERT INTO nodes (id, parent, name) VALUES (1, NULL, 'root'), (2, 1, 'leaf')"), 2)
+        refused(&mut eng, "INSERT INTO nodes (parent, name) VALUES (5, 'lost')", super::VIOLATION)
+        assert_eq(run(&mut eng, "DELETE FROM nodes WHERE id = 1"), 1)
+        assert_eq(lines(&mut eng, "SELECT COUNT(*) FROM nodes"), #["0"])
+    }
+
+    #[test]
+    fn a_referred_value_stays_while_rows_refer_to_it() {
+        let mut eng = opened(fresh("refs_update"))
+        run(&mut eng, "CREATE TABLE teams (id INT64 PRIMARY KEY, code TEXT)")
+        run(&mut eng, "CREATE UNIQUE INDEX ON teams (code)")
+        run(&mut eng, "CREATE TABLE players (id INT64 PRIMARY KEY, team TEXT REFERENCES teams (code))")
+        run(&mut eng, "INSERT INTO teams (code) VALUES ('red'), ('blue')")
+        run(&mut eng, "INSERT INTO players (team) VALUES ('red')")
+        refused(&mut eng, "INSERT INTO players (team) VALUES ('green')", super::VIOLATION)
+        refused(&mut eng, "UPDATE teams SET code = 'crimson' WHERE code = 'red'", super::VIOLATION)
+        assert_eq(run(&mut eng, "UPDATE teams SET code = 'navy' WHERE code = 'blue'"), 1)
+        refused(&mut eng, "DROP TABLE teams", super::VIOLATION)
+        refused(&mut eng, "ALTER TABLE teams DROP COLUMN code", super::VIOLATION)
+        run(&mut eng, "DROP TABLE players")
+        let _ = run(&mut eng, "DROP TABLE teams")
+    }
+
+    #[test]
+    fn a_declaration_is_checked_and_kept_across_a_restart() {
+        let dir = fresh("refs_restart")
+        let mut eng = opened(dir)
+        refused(&mut eng, "CREATE TABLE a (id INT64 PRIMARY KEY, b INT64 REFERENCES nowhere)", "no table")
+        refused(&mut eng, "CREATE TABLE a (b TEXT NOT NULL REFERENCES a ON DELETE SET NULL)", "NOT NULL")
+        blog(&mut eng)
+        assert(eng.close().is_ok())
+        let mut again = opened(dir)
+        refused(&mut again, "INSERT INTO posts (author, title) VALUES (7, 'x')", super::VIOLATION)
+        refused(&mut again, "INSERT INTO users (name) VALUES (NULL)", super::NULL_VIOLATION)
+        assert_eq(run(&mut again, "DELETE FROM users WHERE id = 1"), 1)
+        assert_eq(lines(&mut again, "SELECT editor FROM comments WHERE body = 'b'"), #["NULL"])
+    }
+
+    #[test]
+    fn an_added_column_may_refer_and_is_not_null_only_on_an_empty_table() {
+        let mut eng = opened(fresh("refs_alter"))
+        blog(&mut eng)
+        refused(&mut eng, "ALTER TABLE posts ADD COLUMN slug TEXT NOT NULL", "holds rows")
+        run(&mut eng, "ALTER TABLE posts ADD COLUMN reviewer INT64 REFERENCES users ON DELETE SET NULL")
+        refused(&mut eng, "UPDATE posts SET reviewer = 8 WHERE id = 1", super::VIOLATION)
+        assert_eq(run(&mut eng, "UPDATE posts SET reviewer = 2 WHERE id = 1"), 1)
+        run(&mut eng, "CREATE TABLE empty (id INT64 PRIMARY KEY)")
+        run(&mut eng, "ALTER TABLE empty ADD COLUMN name TEXT NOT NULL")
+        refused(&mut eng, "INSERT INTO empty (id) VALUES (1)", super::NULL_VIOLATION)
+    }
+}

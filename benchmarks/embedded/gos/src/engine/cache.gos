@@ -75,7 +75,7 @@ impl Plans {
         let idx = match self.by_shape.get(shape) {
             Some(k) => k
             None => {
-                let plan = plan::prepare(eng, shape)?
+                let plan = plan::prepare(*eng, shape)?
                 self.plans.push(plan)
                 let k = self.plans.len() - 1
                 self.by_shape.insert(shape, k)
@@ -106,7 +106,7 @@ impl Plans {
         // A statement that changed the catalogue since the entry was resolved may
         // have replaced the table, so its row index and columns are looked up again.
         if self.kv_tables[idx].gen != eng.schema_gen {
-            let def = engine::get_def(eng, table)?
+            let def = engine::get_def(*eng, table)?
             self.kv_tables[idx] = KvTable {
                 tid: kv::rows::open_table(&mut eng.store, table)
                 keys: codec::json::render_plan(def.cols)
@@ -118,7 +118,7 @@ impl Plans {
         // statement layer and by nothing below it. The buffer is handed to the
         // renderer straight off the store, because binding it to a local here would
         // copy the whole file per read.
-        let start, end = kv::rows::span(&mut eng.store, self.kv_tables[idx].tid, id)
+        let start, end = kv::rows::span(eng.store, self.kv_tables[idx].tid, id)
         if end > start {
             let body = codec::json::render_window(
                 eng.store.resident_bytes, start, end, self.kv_tables[idx].keys, id)
@@ -127,7 +127,7 @@ impl Plans {
             }
             return Ok(body)
         }
-        let bytes = match kv::rows::read(&mut eng.store, self.kv_tables[idx].tid, id) {
+        let bytes = match kv::rows::read(eng.store, self.kv_tables[idx].tid, id) {
             kv::Read::Value(b) => b
             kv::Read::Absent => return Ok("")
             kv::Read::Fault(e) => return Err(e)
@@ -143,7 +143,7 @@ impl Plans {
     // than lifted out of it: a `plan::Prepared` carries growable storage, so taking one
     // out by value would copy every field it has.
     fn run_at(&mut self, eng: &mut engine::Engine, idx: i64, args: Vec<codec::Value>) -> Result<engine::QueryResult, String> {
-        self.plans[idx].run(eng, args)
+        self.plans[idx].run(*eng, args)
     }
 
     // Runs an INSERT of a shape the cache has already parsed, filling its
